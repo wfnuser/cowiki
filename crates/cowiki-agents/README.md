@@ -71,7 +71,8 @@ change sets a reviewer must open.
 
 ## Budget
 
-The budget is money (`--max-cost`, USD at `deepseek-chat` list prices), not
+The budget is money (`--max-cost`, USD at DeepSeek-V4.1-Flash peak list
+prices: cache hit $0.006, miss $0.30, output $1.20 per million tokens), not
 raw tokens: a long conversation resends its history on every call, and
 counting those cached tokens at full price would penalise one long
 conversation against many short ones. `--max-tool-calls` caps tool calls.

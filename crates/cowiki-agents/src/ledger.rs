@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Model prices in USD per million tokens. Defaults are DeepSeek
-/// `deepseek-chat` list prices.
+/// Model prices in USD per million tokens. Defaults are DeepSeek-V4.1-Flash
+/// peak list prices (`deepseek-flash`, which also serves the legacy name
+/// `deepseek-chat`); off-peak prices are half.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Prices {
     pub cache_hit: f64,
@@ -17,9 +18,9 @@ pub struct Prices {
 impl Default for Prices {
     fn default() -> Self {
         Self {
-            cache_hit: 0.07,
-            cache_miss: 0.27,
-            output: 1.10,
+            cache_hit: 0.006,
+            cache_miss: 0.30,
+            output: 1.20,
         }
     }
 }
