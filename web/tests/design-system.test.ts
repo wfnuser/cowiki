@@ -245,7 +245,11 @@ test('checkboxes, switches, focus and bare borders are drawn by the design syste
   assert.match(css, /input\[type="checkbox"\] \{[^}]*appearance: none/);
   assert.match(css, /input\[type="checkbox"\]\.cw-switch \{/);
   assert.match(css, /input\[type="number"\]::-webkit-inner-spin-button/);
-  assert.match(css, /:focus-visible \{\s*outline: 2px solid color-mix\(in srgb, var\(--color-accent\)/);
+  assert.match(css, /:where\(input, textarea, select, button, \[role="radio"\], \[role="switch"\]\):focus-visible \{\s*outline: 2px solid color-mix\(in srgb, var\(--color-accent\)/);
+  assert.match(css, /\.agent-composer textarea:focus-visible \{\s*outline: none;/);
+  const composer = sourceOf('components/agent/AgentComposer.tsx');
+  assert.match(composer, /hover:border-border-hover focus-within:border-border-hover/);
+  assert.doesNotMatch(composer, /shadow-/);
   assert.match(css, /::file-selector-button \{ border-color: var\(--color-border\); \}/);
   for (const token of ['popover', 'card', 'chip', 'rest']) {
     assert.match(css, new RegExp(`--shadow-${token}:`), `missing --shadow-${token}`);

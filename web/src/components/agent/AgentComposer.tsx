@@ -71,8 +71,8 @@ export function AgentComposer({
       )}
       <div
         className={cn(
-          'rounded-xl border border-border bg-panel shadow-[var(--shadow-rest)] transition-[border-color,box-shadow] focus-within:border-border-hover focus-within:shadow-[var(--shadow-card)]',
-          blocked && 'bg-bg-secondary/60',
+          'agent-composer rounded-xl border border-border bg-panel transition-[border-color]',
+          blocked ? 'bg-bg-secondary/60' : 'hover:border-border-hover focus-within:border-border-hover',
         )}
       >
         <textarea

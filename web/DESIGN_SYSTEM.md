@@ -262,6 +262,9 @@ one muted line, then *Continue with GitHub* (ink) and *Continue locally*
   its handshake (Codex `model/list`, Claude Code `initialize`, ACP
   `modelState` / `session/new`); CoWiki never adds its own list. A change applies from the
   next message, and new sessions start with the Agent and model used last.
+- The Agent conversation input skips the accent focus outline (user decision
+  2026-11-30). Hover and focus only darken the card border to
+  `--color-border-hover`.
 
 ## Form controls
 
@@ -278,7 +281,8 @@ glow, no native select menu, no number spinner, no native date field.
 | Several fixed modes | A segmented control: a sunk track with a raised chip (see the Agent panel's "Where it works") |
 
 Focus is the accent outline from `index.css` (or the
-`--shadow-focus` ring on fields), never the system ring. A bare `border`
+`--shadow-focus` ring on fields), never the system ring. The Agent
+conversation input is the exception, under Navigation. A bare `border`
 uses `--color-border` (the base rule in `index.css`); Tailwind v4 would
 otherwise draw it in the text colour.
 
