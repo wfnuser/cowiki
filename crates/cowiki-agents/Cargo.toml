@@ -1,0 +1,23 @@
+[package]
+name = "cowiki-agents"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-agent task orchestration for CoWiki: an LLM planner and editor workers that use the M1 knowledge index and M2 governance checks"
+license = "Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "cowiki-agents"
+path = "src/main.rs"
+
+[dependencies]
+cowiki-knowledge = { path = "../cowiki-knowledge" }
+diffy = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+walkdir = "2"
