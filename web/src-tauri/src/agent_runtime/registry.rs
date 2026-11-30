@@ -39,9 +39,12 @@ pub fn native_protocol(agent: AgentKind) -> Option<&'static str> {
     match agent {
         AgentKind::Codex => Some("codex-app-server"),
         AgentKind::Claude => Some("claude-stream-json"),
-        AgentKind::Grok | AgentKind::Antigravity | AgentKind::OpenCode | AgentKind::Hermes => {
-            Some("acp")
-        }
+        AgentKind::Grok
+        | AgentKind::Antigravity
+        | AgentKind::OpenCode
+        | AgentKind::Hermes
+        | AgentKind::Cursor
+        | AgentKind::Kimi => Some("acp"),
     }
 }
 

@@ -36,6 +36,8 @@ test('maps the supported agents to their local CLI command', () => {
   assert.equal(agentInitialCommand('antigravity'), 'agy');
   assert.equal(agentInitialCommand('opencode'), 'opencode');
   assert.equal(agentInitialCommand('hermes'), 'hermes');
+  assert.equal(agentInitialCommand('cursor'), 'cursor-agent');
+  assert.equal(agentInitialCommand('kimi'), 'kimi');
 });
 
 test('uses human-readable names for the selected default agent', () => {
@@ -45,6 +47,8 @@ test('uses human-readable names for the selected default agent', () => {
   assert.equal(agentDisplayName('antigravity'), 'Antigravity CLI');
   assert.equal(agentDisplayName('opencode'), 'OpenCode');
   assert.equal(agentDisplayName('hermes'), 'Hermes Agent');
+  assert.equal(agentDisplayName('cursor'), 'Cursor');
+  assert.equal(agentDisplayName('kimi'), 'Kimi');
 });
 
 test('normalizes terminal dimensions to the PTY contract', () => {

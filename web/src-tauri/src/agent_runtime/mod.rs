@@ -5,8 +5,8 @@
 //! [`commands`]. Providers: Codex (`codex app-server`), Claude Code (its
 //! own stream-json control protocol, the one the Claude Agent SDK uses), and
 //! Agent Client Protocol agents: Antigravity CLI (`agy acp --sandbox`),
-//! Grok (`grok agent stdio`), OpenCode (`opencode acp`), and Hermes Agent
-//! (`hermes acp`).
+//! Grok (`grok agent stdio`), OpenCode (`opencode acp`), Hermes Agent
+//! (`hermes acp`), Cursor (`cursor-agent acp`), and Kimi Code (`kimi acp`).
 
 pub mod acp;
 pub mod auth;
@@ -38,9 +38,12 @@ pub fn open_with_protocol(
     match config.agent {
         AgentKind::Codex => codex::open(config, resume, sink),
         AgentKind::Claude => claude::open(config, resume, sink),
-        AgentKind::Grok | AgentKind::Antigravity | AgentKind::OpenCode | AgentKind::Hermes => {
-            acp::open(config, resume, sink)
-        }
+        AgentKind::Grok
+        | AgentKind::Antigravity
+        | AgentKind::OpenCode
+        | AgentKind::Hermes
+        | AgentKind::Cursor
+        | AgentKind::Kimi => acp::open(config, resume, sink),
     }
 }
 
