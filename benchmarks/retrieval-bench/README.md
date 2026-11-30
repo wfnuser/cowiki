@@ -14,8 +14,8 @@ It executes directly against the same `cowiki_knowledge::{okf, embeddings, citat
      - `ablation_no_graph`: BM25 + dense vector + governance, link expansion disabled
      - `ablation_no_vector`: BM25 + 2-hop link graph + governance, dense vectors disabled
      - `ablation_no_bm25`: dense vector + 2-hop link graph + governance, lexical BM25 disabled
-   - **1b. Unlinked Multi-Hop Lexical Bridge Expansion** (`N = 5`, budget `600` tokens): 2-hop document pairs with **zero** Markdown links or wikilinks between hop-1 and hop-2, verifying query-time salient-term bridging lifts full multi-hop coverage from `0%` to `100%` without evicting direct top seeds.
-   - **1c. Verifiable Citation Relocation & Live Freshness** (`5` anchored claims): zero-LLM SHA-256 + byte-span verification across `Intact` → `Moved` (relocation after edits above the span) → `Changed` (claim mutation detection) → `Missing` (file deletion), plus live disk drift detection (`verify_freshness: true`).
+   - **1b. Unlinked Multi-Hop Lexical Bridge Expansion** (`N = 7`, budget `600` tokens): 2-hop document pairs with **zero** Markdown links or wikilinks between hop-1 and hop-2 (covering CamelCase, kebab-case, and snake_case identifiers), verifying opt-in query-time salient-term bridging (`use_lexical_bridge: true`, backed by `fts5vocab`) lifts full multi-hop coverage from `0%` to `100%` without evicting direct top seeds. Note: lexical bridge is **opt-in (`default: false`)** and inherits FTS5 `unicode61` tokenization (unsegmented CJK clauses without spaces are not split into sub-terms, matching FTS5 itself).
+   - **1c. Verifiable Citation Relocation & Live Freshness** (`5` anchored claims): zero-LLM SHA-256 + byte-span verification across `Intact` → `Moved` (relocation after edits above the span) → `Changed` (claim mutation detection, including CJK bigram Dice similarity) → `Missing` (file deletion), plus live disk drift detection (`verify_freshness: true`).
 2. **OKF v0.3 Governance Correctness**
    - Retired leakage rate (`0%` invariant across both lexical and hybrid search)
    - 1-hop, 2-hop, and frontmatter-only stub `redirect_to` resolution (`100%` invariant)
@@ -37,23 +37,23 @@ Recorded from [`results/baseline_results.json`](results/baseline_results.json) (
 
 | Config | Page Recall | Full Multi-Hop | MRR | 2-Hop Full | Paraphrase Recall | Gov MRR | Avg Tokens | Violations | P50 (ms) | P95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `baseline_fts5` | 68.75% | 45.83% | 0.8125 | 0.00% | 33.33% | 0.8750 | 111.2 | 0 | 0.14 | 0.19 |
-| `ablation_no_graph` | 80.56% | 54.17% | 0.9688 | 12.50% | 100.00% | 1.0000 | 121.7 | 0 | 0.53 | 0.87 |
-| `ablation_no_vector` | 83.33% | 83.33% | 0.7917 | 100.00% | 33.33% | 0.8750 | 352.8 | 0 | 0.77 | 13.12 |
-| `ablation_no_bm25` | 100.00% | 100.00% | 0.8889 | 100.00% | 100.00% | 0.8333 | 509.7 | 0 | 0.83 | 21.84 |
-| **`hybrid_full`** | **100.00%** | **100.00%** | **0.9167** | **100.00%** | **100.00%** | **1.0000** | **505.8** | **0** | **1.25** | **3.83** |
-| **`hybrid_with_lexical_bridge`** | **100.00%** | **100.00%** | **0.9167** | **100.00%** | **100.00%** | **1.0000** | **526.7** | **0** | **2.52** | **6.53** |
+| `baseline_fts5` | 68.75% | 45.83% | 0.8125 | 0.00% | 33.33% | 0.8750 | 111.2 | 0 | 0.12 | 0.16 |
+| `ablation_no_graph` | 80.56% | 54.17% | 0.9688 | 12.50% | 100.00% | 1.0000 | 121.7 | 0 | 0.19 | 0.24 |
+| `ablation_no_vector` | 83.33% | 83.33% | 0.7917 | 100.00% | 33.33% | 0.8750 | 352.8 | 0 | 0.67 | 0.78 |
+| `ablation_no_bm25` | 100.00% | 100.00% | 0.8889 | 100.00% | 100.00% | 0.8333 | 509.7 | 0 | 0.69 | 0.88 |
+| **`hybrid_full`** | **100.00%** | **100.00%** | **0.9167** | **100.00%** | **100.00%** | **1.0000** | **505.8** | **0** | **0.75** | **0.87** |
+| **`hybrid_with_lexical_bridge`** | **100.00%** | **100.00%** | **0.9167** | **100.00%** | **100.00%** | **1.0000** | **522.6** | **0** | **1.21** | **1.37** |
 
 > At a tighter `400`-token budget, both `hybrid_full` and `hybrid_with_lexical_bridge` preserve **100.00%** page recall, **100.00%** full multi-hop coverage, **0.9167** MRR, and **0** budget violations.
 
-### 1b. Unlinked Multi-Hop Lexical Bridge Expansion (Budget = 600 tokens, N = 5)
+### 1b. Unlinked Multi-Hop Lexical Bridge Expansion (Budget = 600 tokens, N = 7)
 
 | Config | Page Recall | Full Multi-Hop | MRR | Avg Tokens | Violations | P50 (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| `explicit_graph_only` | 50.00% | 0.00% | 1.0000 | 31.0 | 0 | 0.19 |
-| **`with_lexical_bridge`** | **100.00%** | **100.00%** | **1.0000** | **57.6** | **0** | **0.34** |
+| `explicit_graph_only` | 50.00% | 0.00% | 1.0000 | 41.7 | 0 | 0.15 |
+| **`with_lexical_bridge`** | **100.00%** | **100.00%** | **1.0000** | **69.4** | **0** | **0.31** |
 
-### 1c. Verifiable Citation Relocation & Live Freshness (5 anchors, avg ~55 us/check)
+### 1c. Verifiable Citation Relocation & Live Freshness (5 anchors, avg ~50 us/check)
 
 | Lifecycle Check | Pass Rate |
 |---|---:|
@@ -77,17 +77,17 @@ Recorded from [`results/baseline_results.json`](results/baseline_results.json) (
 
 | Pages | Units | Links | Rebuild (ms) | Warm Refresh (ms) | DB Size (KB) | Inc Add / Edit / Del (ms) | Equiv vs Full | Query P50 / P95 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|:---:|---:|
-| 100 | 400 | 200 | 21.5 | 0.3 | 1,184.0 | 0.37 / 0.34 / 0.17 | PASS | 1.54 / 1.64 |
-| 500 | 2,000 | 1,000 | 119.3 | 1.6 | 5,400.0 | 0.42 / 0.35 / 0.21 | PASS | 4.86 / 5.38 |
-| 1,000 | 4,000 | 2,000 | 242.7 | 3.2 | 10,660.0 | 0.56 / 0.35 / 0.19 | PASS | 9.38 / 9.53 |
+| 100 | 400 | 200 | 23.8 | 0.4 | 1,272.0 | 0.39 / 0.36 / 0.19 | PASS | 1.69 / 1.91 |
+| 500 | 2,000 | 1,000 | 131.2 | 1.5 | 5,872.0 | 0.61 / 0.44 / 0.25 | PASS | 5.51 / 5.90 |
+| 1,000 | 4,000 | 2,000 | 273.0 | 2.9 | 11,604.0 | 0.42 / 0.40 / 0.21 | PASS | 10.10 / 10.31 |
 
 ### 4. Concurrent Read Throughput (SQLite WAL, 500-page Space)
 
 | Threads | Queries | Wall (ms) | Throughput (QPS) | P50 (ms) | P95 (ms) | Errors |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 40 | 190.7 | 209.8 | 4.74 | 5.27 | 0 |
-| 4 | 160 | 452.4 | 353.6 | 10.92 | 13.64 | 0 |
-| 8 | 320 | 1,854.9 | 172.5 | 45.87 | 53.78 | 0 |
+| 1 | 40 | 220.1 | 181.8 | 5.45 | 5.85 | 0 |
+| 4 | 160 | 620.2 | 258.0 | 14.90 | 19.14 | 0 |
+| 8 | 320 | 2,376.6 | 134.7 | 58.46 | 67.28 | 0 |
 
 ## How to Run
 

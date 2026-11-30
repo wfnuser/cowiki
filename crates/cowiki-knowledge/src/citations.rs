@@ -321,17 +321,57 @@ fn find_exact_relocation(
     None
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF // Hiragana / Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
 fn tokenize_set(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter_map(|tok| {
-            let low = tok.to_ascii_lowercase();
-            if low.len() >= 2 {
-                Some(low)
-            } else {
-                None
+    let mut tokens = HashSet::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut HashSet<String>| {
+        if buf.len() >= 2 {
+            out.insert(buf.to_ascii_lowercase());
+        }
+        buf.clear();
+    };
+    let flush_cjk = |run: &mut Vec<char>, out: &mut HashSet<String>| {
+        if run.len() == 1 {
+            out.insert(run[0].to_string());
+        } else if run.len() >= 2 {
+            for pair in run.windows(2) {
+                let mut bg = String::with_capacity(8);
+                bg.push(pair[0]);
+                bg.push(pair[1]);
+                out.insert(bg);
             }
-        })
-        .collect()
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            ascii_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
+    tokens
 }
 
 fn dice_similarity(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
@@ -431,5 +471,51 @@ mod tests {
         escaped.page_path = "../outside.md".to_string();
         let v6 = verify_citation(dir.path(), &escaped);
         assert!(matches!(v6.status, CitationStatus::Unverified { .. }));
+    }
+
+    #[test]
+    fn citation_verification_detects_changed_cjk_passages() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("policy-zh.md");
+        let original =
+            "# 审计保留策略\n\n## 财务日志\n\n已入账的财务分类账日志必须在不可变对象存储中保留七年。\n";
+        fs::write(&file_path, original).unwrap();
+
+        let excerpt = "已入账的财务分类账日志必须在不可变对象存储中保留七年。";
+        let (b0, b1) = line_span_to_byte_range(original, 5, 5);
+        let anchor = CitationAnchor {
+            page_path: "policy-zh.md".to_string(),
+            file_sha256: sha256_hex(original.as_bytes()),
+            snippet_sha256: sha256_hex(excerpt.as_bytes()),
+            start_line: 5,
+            end_line: 5,
+            byte_start: b0,
+            byte_end: b1,
+            excerpt: excerpt.to_string(),
+        };
+
+        assert_eq!(
+            verify_citation(dir.path(), &anchor).status,
+            CitationStatus::Intact
+        );
+
+        // Edit two Chinese characters in the sentence; CJK bigram Dice similarity stays high.
+        let edited =
+            "# 审计保留策略\n\n## 财务日志\n\n已入账的财务分类账日志必须在不可变对象存储中保留十年。\n";
+        fs::write(&file_path, edited).unwrap();
+        let verified = verify_citation(dir.path(), &anchor);
+        match verified.status {
+            CitationStatus::Changed {
+                similarity,
+                best_start_line,
+                best_end_line,
+                ..
+            } => {
+                assert!(similarity >= DEFAULT_CHANGED_SIMILARITY_THRESHOLD);
+                assert_eq!(best_start_line, 5);
+                assert_eq!(best_end_line, 5);
+            }
+            other => panic!("expected Changed for edited CJK sentence, got {other:?}"),
+        }
     }
 }

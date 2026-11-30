@@ -114,6 +114,7 @@ const CREATE_SCHEMA: &str = "CREATE TABLE knowledge_index_metadata (
         content_rowid='id',
         tokenize='unicode61 remove_diacritics 2'
     );
+    CREATE VIRTUAL TABLE knowledge_units_fts_vocab USING fts5vocab(knowledge_units_fts, 'row');
     CREATE TRIGGER knowledge_units_insert AFTER INSERT ON knowledge_units BEGIN
         INSERT INTO knowledge_units_fts(rowid, page_title, section_heading, aliases_text, body)
         VALUES (new.id, new.page_title, new.section_heading, new.aliases_text, new.body);
@@ -140,7 +141,7 @@ const CREATE_SCHEMA: &str = "CREATE TABLE knowledge_index_metadata (
     CREATE INDEX unit_links_source_unit ON unit_links(space_id, source_unit_id);
     CREATE INDEX unit_links_source_path ON unit_links(space_id, source_path);
     CREATE INDEX unit_links_target ON unit_links(space_id, target);
-    CREATE TABLE embedding_cache (
+    CREATE TABLE IF NOT EXISTS embedding_cache (
         model TEXT NOT NULL,
         content_sha256 TEXT NOT NULL,
         dim INTEGER NOT NULL,
@@ -211,9 +212,9 @@ impl Default for HybridSearchOptions {
             use_lexical: Some(true),
             use_vector: Some(true),
             use_graph_expansion: Some(true),
-            use_lexical_bridge: Some(true),
+            use_lexical_bridge: Some(false),
             max_bridge_hops: Some(1),
-            bridge_term_limit: Some(10),
+            bridge_term_limit: Some(4),
             verify_freshness: Some(false),
             scope_filter: None,
             as_of_date: None,
@@ -339,6 +340,7 @@ fn schema_is_structurally_healthy(connection: &Connection) -> bool {
         ("table", "page_links"),
         ("table", "knowledge_units"),
         ("table", "knowledge_units_fts"),
+        ("table", "knowledge_units_fts_vocab"),
         ("table", "unit_links"),
         ("table", "embedding_cache"),
         ("trigger", "indexed_pages_insert"),
@@ -400,6 +402,9 @@ fn schema_is_structurally_healthy(connection: &Connection) -> bool {
             )
             .is_err()
         || connection
+            .prepare("SELECT term, doc FROM knowledge_units_fts_vocab LIMIT 0")
+            .is_err()
+        || connection
             .prepare("SELECT model, content_sha256, dim, vector_blob FROM embedding_cache LIMIT 0")
             .is_err()
     {
@@ -457,26 +462,38 @@ pub fn repair_if_corrupt(connection: &mut Connection) -> Result<(), String> {
 }
 
 fn reset_schema(connection: &mut Connection) -> Result<(), String> {
+    // Preserve content-addressed embeddings across structural schema rebuilds
+    // so remote embedding providers do not re-embed unchanged units on upgrade.
+    let preserve_embedding_cache = connection
+        .prepare("SELECT model, content_sha256, dim, vector_blob FROM embedding_cache LIMIT 0")
+        .is_ok();
     let transaction = connection
         .transaction()
         .map_err(|error| format!("cannot reset the disposable local search index: {error}"))?;
+    let drop_cache_sql = if preserve_embedding_cache {
+        ""
+    } else {
+        "DROP TABLE IF EXISTS embedding_cache;\n"
+    };
+    let drop_sql = format!(
+        "{drop_cache_sql}\
+         DROP TABLE IF EXISTS unit_links;
+         DROP TRIGGER IF EXISTS knowledge_units_insert;
+         DROP TRIGGER IF EXISTS knowledge_units_delete;
+         DROP TRIGGER IF EXISTS knowledge_units_update;
+         DROP TABLE IF EXISTS knowledge_units_fts_vocab;
+         DROP TABLE IF EXISTS knowledge_units_fts;
+         DROP TABLE IF EXISTS knowledge_units;
+         DROP TRIGGER IF EXISTS indexed_pages_insert;
+         DROP TRIGGER IF EXISTS indexed_pages_delete;
+         DROP TRIGGER IF EXISTS indexed_pages_update;
+         DROP TABLE IF EXISTS indexed_pages_fts;
+         DROP TABLE IF EXISTS page_links;
+         DROP TABLE IF EXISTS indexed_pages;
+         DROP TABLE IF EXISTS knowledge_index_metadata;"
+    );
     transaction
-        .execute_batch(
-            "DROP TABLE IF EXISTS embedding_cache;
-             DROP TABLE IF EXISTS unit_links;
-             DROP TRIGGER IF EXISTS knowledge_units_insert;
-             DROP TRIGGER IF EXISTS knowledge_units_delete;
-             DROP TRIGGER IF EXISTS knowledge_units_update;
-             DROP TABLE IF EXISTS knowledge_units_fts;
-             DROP TABLE IF EXISTS knowledge_units;
-             DROP TRIGGER IF EXISTS indexed_pages_insert;
-             DROP TRIGGER IF EXISTS indexed_pages_delete;
-             DROP TRIGGER IF EXISTS indexed_pages_update;
-             DROP TABLE IF EXISTS indexed_pages_fts;
-             DROP TABLE IF EXISTS page_links;
-             DROP TABLE IF EXISTS indexed_pages;
-             DROP TABLE IF EXISTS knowledge_index_metadata;",
-        )
+        .execute_batch(&drop_sql)
         .and_then(|_| transaction.execute_batch(CREATE_SCHEMA))
         .map_err(|error| format!("cannot reset the disposable local search index: {error}"))?;
     transaction
@@ -1280,9 +1297,9 @@ pub fn hybrid_search_with_scorer(
     let use_lexical = options.use_lexical.unwrap_or(true);
     let use_vector = options.use_vector.unwrap_or(true);
     let use_graph_expansion = options.use_graph_expansion.unwrap_or(true);
-    let use_lexical_bridge = options.use_lexical_bridge.unwrap_or(true);
+    let use_lexical_bridge = options.use_lexical_bridge.unwrap_or(false);
     let max_bridge_hops = options.max_bridge_hops.unwrap_or(1).min(2);
-    let bridge_term_limit = options.bridge_term_limit.unwrap_or(10).clamp(1, 24);
+    let bridge_term_limit = options.bridge_term_limit.unwrap_or(4).clamp(1, 12);
     let verify_freshness = options.verify_freshness.unwrap_or(false);
     let scope_filter = options
         .scope_filter
@@ -1804,21 +1821,23 @@ pub fn hybrid_search_with_scorer(
             .map(|(sc, uid, _, _)| (uid.clone(), *sc))
             .collect();
 
-        // Compute lightweight corpus term DF across indexed units once for IDF weighting.
-        let (total_units, term_df) = load_space_term_df(connection, space_id)?;
+        // Read total indexed unit count in O(1); per-term document frequencies are
+        // looked up lazily from `knowledge_units_fts_vocab` only for tokens appearing
+        // in the top seed units (avoiding any full-Space scan).
+        let total_units = count_indexed_units(connection)?;
         let query_term_set: HashSet<String> = query_terms.iter().cloned().collect();
 
         for bridge_hop in 1..=max_bridge_hops {
             let seed_uids: Vec<String> = hop_seeds.iter().map(|(u, _)| u.clone()).collect();
             let seed_units = load_units_by_ids(connection, space_id, &seed_uids)?;
             let bridge_terms = extract_salient_bridge_terms(
+                connection,
                 &hop_seeds,
                 &seed_units,
                 &query_term_set,
-                &term_df,
                 total_units,
                 bridge_term_limit,
-            );
+            )?;
             if bridge_terms.is_empty() {
                 break;
             }
@@ -2187,62 +2206,102 @@ struct SalientBridgeTerm {
     rank_score: f64,
 }
 
-fn load_space_term_df(
-    connection: &Connection,
-    space_id: &str,
-) -> Result<(usize, HashMap<String, usize>), String> {
-    let mut stmt = connection
-        .prepare(
-            "SELECT page_title, section_heading, body FROM knowledge_units WHERE space_id = ?1",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([space_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+fn count_indexed_units(connection: &Connection) -> Result<usize, String> {
+    connection
+        .query_row("SELECT COUNT(*) FROM knowledge_units", [], |row| {
+            row.get::<_, i64>(0)
         })
-        .map_err(|e| e.to_string())?;
-    let mut total_units = 0usize;
-    let mut df: HashMap<String, usize> = HashMap::new();
-    for row in rows {
-        let (title, heading, body) = row.map_err(|e| e.to_string())?;
-        total_units += 1;
-        let combined = format!("{title} {heading} {body}");
-        let mut uniq: HashSet<String> = HashSet::new();
-        for tok in bridge_tokens(&combined) {
-            uniq.insert(tok);
-        }
-        for tok in uniq {
-            *df.entry(tok).or_insert(0) += 1;
-        }
-    }
-    Ok((total_units, df))
+        .map(|n| n.max(0) as usize)
+        .map_err(|e| e.to_string())
 }
 
+/// Look up FTS5 document frequencies (`doc` count) from `knowledge_units_fts_vocab`
+/// strictly for the candidate tokens extracted from top seed units.
+/// Uses the exact same `unicode61` tokenization as `MATCH` in O(|candidates| * log |vocab|).
+fn load_fts_vocab_term_df(
+    connection: &Connection,
+    candidate_terms: &HashSet<String>,
+) -> Result<HashMap<String, usize>, String> {
+    let mut df: HashMap<String, usize> = HashMap::with_capacity(candidate_terms.len());
+    if candidate_terms.is_empty() {
+        return Ok(df);
+    }
+    let terms: Vec<&str> = candidate_terms.iter().map(String::as_str).collect();
+    for chunk in terms.chunks(250) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT term, doc FROM knowledge_units_fts_vocab WHERE term IN ({placeholders})"
+        );
+        let mut stmt = connection.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (term, doc_count) = row.map_err(|e| e.to_string())?;
+            if doc_count > 0 {
+                df.insert(term, doc_count as usize);
+            }
+        }
+    }
+    Ok(df)
+}
+
+const BRIDGE_STOPS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+    "had", "not", "but", "how", "what", "who", "when", "where", "which", "does", "did", "can",
+    "will", "into", "about", "after", "before", "under", "over", "between", "through", "during",
+    "their", "they", "them", "there", "these", "those", "also", "more", "most", "some", "such",
+    "only", "same", "than", "very", "each", "other", "all", "any", "both", "one", "two", "three",
+    "must", "should", "could", "would", "being", "been", "using", "used", "uses", "within",
+    "every", "section", "overview", "summary", "notes", "page",
+];
+
+/// Tokenize text using the same alphanumeric separator boundary as FTS5 `unicode61`
+/// (splitting on `-`, `_`, and punctuation so every emitted token matches `fts5vocab`).
+/// Note: like FTS5 `unicode61`, contiguous CJK runs without spaces are not segmented
+/// into words; compound kebab-case / snake_case identifiers are handled as exact phrases
+/// by `extract_compound_identifiers`.
 fn bridge_tokens(text: &str) -> Vec<String> {
-    const BRIDGE_STOPS: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
-        "had", "not", "but", "how", "what", "who", "when", "where", "which", "does", "did", "can",
-        "will", "into", "about", "after", "before", "under", "over", "between", "through",
-        "during", "their", "they", "them", "there", "these", "those", "also", "more", "most",
-        "some", "such", "only", "same", "than", "very", "each", "other", "all", "any", "both",
-        "one", "two", "three", "must", "should", "could", "would", "being", "been", "using",
-        "used", "uses", "within", "every", "section", "overview", "summary", "notes", "page",
-    ];
-    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+    text.split(|c: char| !c.is_alphanumeric())
         .filter_map(|raw| {
-            let trimmed = raw.trim_matches(|c: char| c == '-' || c == '_');
-            let low = trimmed.to_ascii_lowercase();
-            if low.len() >= 3 && !BRIDGE_STOPS.contains(&low.as_str()) {
+            let low = raw.to_lowercase();
+            if low.chars().count() >= 3 && !BRIDGE_STOPS.contains(&low.as_str()) {
                 Some(low)
             } else {
                 None
             }
         })
         .collect()
+}
+
+/// Extract kebab-case and snake_case identifiers (e.g. `ledger-pipeline`, `ledger_pipeline`)
+/// as space-separated adjacent phrases (`"ledger pipeline"`) matching FTS5 `unicode61`
+/// exact phrase queries.
+fn extract_compound_identifiers(sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in sentence.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        let trimmed = raw.trim_matches(|c: char| c == '-' || c == '_');
+        if !(trimmed.contains('-') || trimmed.contains('_')) {
+            continue;
+        }
+        let parts: Vec<String> = trimmed
+            .split(['-', '_'])
+            .filter_map(|seg| {
+                let low = seg.to_lowercase();
+                if low.chars().count() >= 2 {
+                    Some(low)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if parts.len() >= 2 && parts.len() <= 4 {
+            out.push(parts.join(" "));
+        }
+    }
+    out
 }
 
 fn extract_capitalized_phrases(sentence: &str) -> Vec<String> {
@@ -2261,7 +2320,9 @@ fn extract_capitalized_phrases(sentence: &str) -> Vec<String> {
                 && cleaned.chars().skip(1).all(|c| c.is_ascii_lowercase())
                 && cleaned.len() <= 4)
         {
-            cur.push(cleaned.to_ascii_lowercase());
+            for sub in cleaned.split('-').filter(|s| s.len() >= 2) {
+                cur.push(sub.to_lowercase());
+            }
             if cur.len() >= 2 && cur.len() <= 3 {
                 phrases.push(cur.join(" "));
             }
@@ -2272,21 +2333,32 @@ fn extract_capitalized_phrases(sentence: &str) -> Vec<String> {
     phrases
 }
 
+struct SeedSentence {
+    uid: String,
+    seed_score: f64,
+    seed_w: f64,
+    toks: Vec<String>,
+    compounds: Vec<String>,
+    cap_phrases: Vec<String>,
+}
+
 fn extract_salient_bridge_terms(
+    connection: &Connection,
     seeds: &[(String, f64)],
     seed_units: &HashMap<String, StoredUnit>,
     query_terms: &HashSet<String>,
-    term_df: &HashMap<String, usize>,
     total_units: usize,
     term_limit: usize,
-) -> Vec<SalientBridgeTerm> {
+) -> Result<Vec<SalientBridgeTerm>, String> {
     if total_units < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let max_df = ((total_units as f64) * 0.35).ceil().max(3.0) as usize;
+    let max_df = ((total_units as f64) * 0.35).ceil().clamp(3.0, 128.0) as usize;
     let total_f = total_units as f64;
-    let mut best_by_term: HashMap<String, SalientBridgeTerm> = HashMap::new();
 
+    // Pass 1: collect candidate single tokens and phrases strictly from top seed units.
+    let mut vocab_queries: HashSet<String> = HashSet::new();
+    let mut seed_sentences: Vec<SeedSentence> = Vec::new();
     for (rank_idx, (uid, seed_score)) in seeds.iter().enumerate() {
         let Some(unit) = seed_units.get(uid) else {
             continue;
@@ -2299,75 +2371,124 @@ fn extract_salient_bridge_terms(
                 continue;
             }
             let toks = bridge_tokens(trimmed);
-            if toks.is_empty() {
+            let compounds = extract_compound_identifiers(trimmed);
+            let cap_phrases = extract_capitalized_phrases(trimmed);
+            if toks.is_empty() && compounds.is_empty() && cap_phrases.is_empty() {
                 continue;
             }
-            let cooccurs_with_query = toks.iter().any(|t| query_terms.contains(t));
-            let cooccur_boost = if cooccurs_with_query { 1.65 } else { 1.0 };
-
-            let mut local_tf: HashMap<String, usize> = HashMap::new();
             for tok in &toks {
-                *local_tf.entry(tok.clone()).or_insert(0) += 1;
+                vocab_queries.insert(tok.clone());
             }
-
-            // 1. Single distinctive terms with corpus df in [2, max_df]
-            for (term, tf) in local_tf {
-                if query_terms.contains(&term) {
-                    continue;
-                }
-                let df = term_df.get(&term).copied().unwrap_or(0);
-                if df < 2 || df > max_df {
-                    continue;
-                }
-                let idf = ((total_f + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
-                let score = (1.0 + (tf as f64).ln()) * idf * cooccur_boost * seed_w;
-                let entry = best_by_term
-                    .entry(term.clone())
-                    .or_insert_with(|| SalientBridgeTerm {
-                        term: term.clone(),
-                        idf,
-                        parent_score: *seed_score,
-                        origin_unit_id: uid.clone(),
-                        rank_score: 0.0,
-                    });
-                entry.rank_score += score;
-                if *seed_score > entry.parent_score {
-                    entry.parent_score = *seed_score;
-                    entry.origin_unit_id = uid.clone();
+            for phrase in compounds.iter().chain(cap_phrases.iter()) {
+                for part in phrase.split_whitespace() {
+                    vocab_queries.insert(part.to_string());
                 }
             }
+            seed_sentences.push(SeedSentence {
+                uid: uid.clone(),
+                seed_score: *seed_score,
+                seed_w,
+                toks,
+                compounds,
+                cap_phrases,
+            });
+        }
+    }
 
-            // 2. Capitalized multi-word entity phrases whose component tokens exist in the corpus
-            for phrase in extract_capitalized_phrases(trimmed) {
-                let parts: Vec<&str> = phrase.split_whitespace().collect();
-                if parts.iter().all(|p| query_terms.contains(*p)) {
-                    continue;
+    if vocab_queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Pass 2: O(|seed_vocab| * log |corpus_vocab|) lookup via FTS5 `fts5vocab`.
+    let term_df = load_fts_vocab_term_df(connection, &vocab_queries)?;
+    let mut best_by_term: HashMap<String, SalientBridgeTerm> = HashMap::new();
+
+    for SeedSentence {
+        uid,
+        seed_score,
+        seed_w,
+        toks,
+        compounds,
+        cap_phrases,
+    } in seed_sentences
+    {
+        let cooccurs_with_query = toks.iter().any(|t| query_terms.contains(t));
+        let cooccur_boost = if cooccurs_with_query { 1.65 } else { 1.0 };
+
+        let mut local_tf: HashMap<String, usize> = HashMap::new();
+        for tok in &toks {
+            *local_tf.entry(tok.clone()).or_insert(0) += 1;
+        }
+
+        // 1. Single distinctive FTS5 tokens with corpus df in [2, max_df]
+        for (term, tf) in local_tf {
+            if query_terms.contains(&term) {
+                continue;
+            }
+            let df = term_df.get(&term).copied().unwrap_or(0);
+            if df < 2 || df > max_df {
+                continue;
+            }
+            let idf = ((total_f + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+            let score = (1.0 + (tf as f64).ln()) * idf * cooccur_boost * seed_w;
+            let entry = best_by_term
+                .entry(term.clone())
+                .or_insert_with(|| SalientBridgeTerm {
+                    term: term.clone(),
+                    idf,
+                    parent_score: seed_score,
+                    origin_unit_id: uid.clone(),
+                    rank_score: 0.0,
+                });
+            entry.rank_score += score;
+            if seed_score > entry.parent_score {
+                entry.parent_score = seed_score;
+                entry.origin_unit_id = uid.clone();
+            }
+        }
+
+        // 2. Compound kebab-case / snake_case identifiers (`ledger-pipeline` / `ledger_pipeline`)
+        //    and capitalized multi-word entity phrases matched as exact adjacent FTS5 phrases.
+        for (phrase, phrase_boost) in compounds
+            .into_iter()
+            .map(|p| (p, 1.55_f64))
+            .chain(cap_phrases.into_iter().map(|p| (p, 1.45_f64)))
+        {
+            let parts: Vec<&str> = phrase.split_whitespace().collect();
+            if parts.len() < 2 || parts.iter().all(|p| query_terms.contains(*p)) {
+                continue;
+            }
+            let mut min_df = usize::MAX;
+            let mut all_present = true;
+            for p in &parts {
+                match term_df.get(*p).copied() {
+                    Some(d) if d >= 2 => {
+                        min_df = min_df.min(d);
+                    }
+                    _ => {
+                        all_present = false;
+                        break;
+                    }
                 }
-                let min_df = parts
-                    .iter()
-                    .filter_map(|p| term_df.get(*p).copied())
-                    .min()
-                    .unwrap_or(0);
-                if min_df < 2 || min_df > max_df {
-                    continue;
-                }
-                let idf = ((total_f + 1.0) / (min_df as f64 + 1.0)).ln() + 1.0;
-                let score = 1.45 * idf * cooccur_boost * seed_w;
-                let entry =
-                    best_by_term
-                        .entry(phrase.clone())
-                        .or_insert_with(|| SalientBridgeTerm {
-                            term: phrase.clone(),
-                            idf,
-                            parent_score: *seed_score,
-                            origin_unit_id: uid.clone(),
-                            rank_score: 0.0,
-                        });
-                entry.rank_score += score;
-                if *seed_score > entry.parent_score {
-                    entry.parent_score = *seed_score;
-                    entry.origin_unit_id = uid.clone();
-                }
+            }
+            if !all_present || min_df == usize::MAX || min_df > max_df {
+                continue;
+            }
+            let idf = ((total_f + 1.0) / (min_df as f64 + 1.0)).ln() + 1.0;
+            let score = phrase_boost * idf * cooccur_boost * seed_w;
+            let entry = best_by_term
+                .entry(phrase.clone())
+                .or_insert_with(|| SalientBridgeTerm {
+                    term: phrase.clone(),
+                    idf,
+                    parent_score: seed_score,
+                    origin_unit_id: uid.clone(),
+                    rank_score: 0.0,
+                });
+            entry.rank_score += score;
+            if seed_score > entry.parent_score {
+                entry.parent_score = seed_score;
+                entry.origin_unit_id = uid.clone();
             }
         }
     }
@@ -2380,26 +2501,29 @@ fn extract_salient_bridge_terms(
             .then_with(|| left.term.cmp(&right.term))
     });
     ranked.truncate(term_limit);
-    ranked
+    Ok(ranked)
 }
 
 fn bridge_fts_expression(term: &str) -> String {
     let parts: Vec<String> = term
-        .split_whitespace()
+        .split(|c: char| !c.is_alphanumeric())
         .filter_map(|part| {
-            let safe: String = part
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if safe.len() >= 2 {
-                Some(format!("\"{safe}\""))
+            let safe = part.to_lowercase();
+            if safe.chars().count() >= 2 {
+                Some(safe)
             } else {
                 None
             }
         })
         .collect();
-    parts.join(" AND ")
+    if parts.is_empty() {
+        String::new()
+    } else {
+        // Quoted multi-token string in FTS5 matches exact adjacent tokens, covering
+        // CamelCase (`"ledgerpipeline"`), kebab-case (`"ledger pipeline"`),
+        // snake_case (`"ledger pipeline"`), and multi-word entity phrases consistently.
+        format!("\"{}\"", parts.join(" "))
+    }
 }
 
 fn query_fts_units(
@@ -4192,5 +4316,163 @@ mod tests {
         assert_eq!(res.status, "ok");
         assert!(res.evidence.iter().any(|e| e.page_path == "archive.md"));
         assert!(res.evidence.iter().any(|e| e.page_path == "service-a.md"));
+    }
+
+    #[test]
+    fn hybrid_search_defaults_lexical_bridge_off_and_matches_mcp_contract() {
+        let defaults = HybridSearchOptions::default();
+        assert_eq!(defaults.use_lexical_bridge, Some(false));
+        assert_eq!(defaults.bridge_term_limit, Some(4));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("edge.md"),
+            "# Edge Ingress\n\nMobile traffic delegates proof checks to QuasarVerifier.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("enclave.md"),
+            "# Enclave Cadence\n\nQuasarVerifier rotates ephemeral hardware tokens every 12 hours.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("misc.md"), "# Office\n\nWhiteboard markers.\n").unwrap();
+
+        let mut db = open_memory_db();
+        rebuild_space(&mut db, "space-default-off", root).unwrap();
+
+        // Both Default::default() and an explicit None (as sent when an MCP field is omitted)
+        // must keep lexical bridge disabled.
+        let omitted = hybrid_search(
+            &db,
+            "space-default-off",
+            root,
+            "Edge Ingress mobile traffic",
+            &HybridSearchOptions {
+                use_vector: Some(false),
+                use_lexical_bridge: None,
+                bridge_term_limit: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(omitted.explored_bridges.is_empty());
+        assert!(!omitted
+            .evidence
+            .iter()
+            .any(|item| item.page_path == "enclave.md"));
+    }
+
+    #[test]
+    fn lexical_bridge_handles_camelcase_kebab_case_and_snake_case_identifiers() {
+        for (label, ident) in [
+            ("camelcase", "LedgerPipeline"),
+            ("kebab", "ledger-pipeline"),
+            ("snake", "ledger_pipeline"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::write(
+                root.join("billing.md"),
+                format!("# Billing Service\n\nInvoices route into {ident} for clearing.\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("archival.md"),
+                format!(
+                    "# Archival Rule\n\n{ident} persists immutable journals for seven years.\n"
+                ),
+            )
+            .unwrap();
+            for i in 0..4 {
+                std::fs::write(
+                    root.join(format!("filler-{i}.md")),
+                    format!("# Filler {i}\n\nUnrelated cafeteria schedule item {i}.\n"),
+                )
+                .unwrap();
+            }
+
+            let mut db = open_memory_db();
+            rebuild_space(&mut db, "space-ident", root).unwrap();
+
+            let res = hybrid_search(
+                &db,
+                "space-ident",
+                root,
+                "Billing Service invoices clearing",
+                &HybridSearchOptions {
+                    token_budget: Some(600),
+                    use_vector: Some(false),
+                    use_graph_expansion: Some(true),
+                    use_lexical_bridge: Some(true),
+                    max_bridge_hops: Some(1),
+                    bridge_term_limit: Some(4),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !res.explored_bridges.is_empty(),
+                "expected explored_bridges for {label} identifier `{ident}`"
+            );
+            let bridged = res
+                .evidence
+                .iter()
+                .find(|item| item.page_path == "archival.md")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected archival.md via lexical bridge for {label} `{ident}`, got: {:?}",
+                        res.evidence
+                            .iter()
+                            .map(|e| &e.page_path)
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(bridged.retrieval_channel, "lexical_bridge_hop_1");
+        }
+    }
+
+    #[test]
+    fn schema_upgrade_from_v4_to_v5_preserves_embedding_cache() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE knowledge_index_metadata (singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL);
+             INSERT INTO knowledge_index_metadata (singleton, schema_version) VALUES (1, 4);
+             CREATE TABLE indexed_pages (id INTEGER PRIMARY KEY, space_id TEXT, path TEXT, title TEXT, body TEXT, modified_ns INTEGER);
+             CREATE TABLE embedding_cache (
+                 model TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 dim INTEGER NOT NULL,
+                 vector_blob BLOB NOT NULL,
+                 PRIMARY KEY (model, content_sha256)
+             );
+             INSERT INTO embedding_cache (model, content_sha256, dim, vector_blob)
+             VALUES ('remote-embed-v1', 'deadbeef01234567', 4, X'0000803F000000400000404000008040');",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        let ver: i64 = conn
+            .query_row(
+                "SELECT schema_version FROM knowledge_index_metadata WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert!(schema_is_structurally_healthy(&conn));
+
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embedding_cache
+                 WHERE model = 'remote-embed-v1' AND content_sha256 = 'deadbeef01234567' AND dim = 4",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            preserved, 1,
+            "schema v4 -> v5 rebuild must preserve existing embedding_cache entries"
+        );
     }
 }

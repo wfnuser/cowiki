@@ -536,6 +536,38 @@ mod tests {
         .unwrap();
         engine.rebuild_search_index(&slug).unwrap();
 
+        // Omitting use_lexical_bridge defaults to false (matching MCP inputSchema).
+        let unbridged = super::handle_request(
+            &engine,
+            &slug,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "hybrid_search",
+                    "arguments": {
+                        "query": "Ingress Node mobile traffic",
+                        "token_budget": 600,
+                        "use_vector": false
+                    }
+                }
+            }),
+        );
+        assert_eq!(unbridged["result"]["isError"], false, "{unbridged}");
+        let unbridged_sc = &unbridged["result"]["structuredContent"];
+        assert!(unbridged_sc["exploredBridges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let unbridged_paths: Vec<&str> = unbridged_sc["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["pagePath"].as_str())
+            .collect();
+        assert!(!unbridged_paths.contains(&"nebula-rules.md"));
+
         let bridged = super::handle_request(
             &engine,
             &slug,

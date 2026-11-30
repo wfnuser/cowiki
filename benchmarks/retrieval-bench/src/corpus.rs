@@ -521,6 +521,24 @@ const UNLINKED_BRIDGE_PAGES: &[FixturePage] = &[
         path: "policies/boreal-revocation.md",
         body: "---\ntype: Policy\ntitle: Publisher Revocation List\nstatus: active\nverified: true\n---\n\n# Publisher Revocation List\n\n## Emergency Ban\n\nBorealSigner rejects compromised publisher keys within 60 seconds using signed CRL deltas.\n",
     },
+    // Pair 6 (kebab-case identifier): Shard Router -> quorum-arbiter -> Split-Brain Policy
+    FixturePage {
+        path: "notes/shard-router.md",
+        body: "---\ntype: Architecture\ntitle: Shard Traffic Router\nstatus: active\nverified: true\n---\n\n# Shard Traffic Router\n\n## Partition Handling\n\nRegional proxies hand ambiguous write leases to quorum-arbiter during link drops.\n",
+    },
+    FixturePage {
+        path: "policies/quorum-arbiter-rules.md",
+        body: "---\ntype: Policy\ntitle: Split-Brain Freeze Policy\nstatus: active\nverified: true\n---\n\n# Split-Brain Freeze Policy\n\n## Fencing Window\n\nquorum-arbiter halts minority partition commits after 3 consecutive missed heartbeats.\n",
+    },
+    // Pair 7 (snake_case identifier): Backup Scheduler -> snapshot_verifier -> Checksum Spec
+    FixturePage {
+        path: "notes/backup-scheduler.md",
+        body: "---\ntype: Architecture\ntitle: Nightly Backup Scheduler\nstatus: active\nverified: true\n---\n\n# Nightly Backup Scheduler\n\n## Archive Validation\n\nCompleted tarballs trigger snapshot_verifier prior to cold replication.\n",
+    },
+    FixturePage {
+        path: "policies/snapshot-checksum.md",
+        body: "---\ntype: Policy\ntitle: Archive Checksum Spec\nstatus: active\nverified: true\n---\n\n# Archive Checksum Spec\n\n## Integrity Proof\n\nsnapshot_verifier validates BLAKE3 merkle manifests against hardware-signed roots.\n",
+    },
     // Distractors to keep IDF meaningful
     FixturePage {
         path: "notes/office-supplies.md",
@@ -570,6 +588,18 @@ pub const UNLINKED_BRIDGE_QUERIES: &[EvalQuery] = &[
         category: "unlinked_2hop",
         query: "Extension Installer third-party bundles package unpack",
         supporting_pages: &["notes/plugin-installer.md", "policies/boreal-revocation.md"],
+    },
+    EvalQuery {
+        id: "ub_shard_kebab",
+        category: "unlinked_2hop",
+        query: "Shard Traffic Router regional proxies ambiguous write leases",
+        supporting_pages: &["notes/shard-router.md", "policies/quorum-arbiter-rules.md"],
+    },
+    EvalQuery {
+        id: "ub_backup_snake",
+        category: "unlinked_2hop",
+        query: "Nightly Backup Scheduler completed tarballs cold replication",
+        supporting_pages: &["notes/backup-scheduler.md", "policies/snapshot-checksum.md"],
     },
 ];
 

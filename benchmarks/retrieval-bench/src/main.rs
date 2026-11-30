@@ -2208,4 +2208,89 @@ mod tests {
         assert_eq!(hyb.budget_violations, 0);
         assert_eq!(hyb.full_multihop_coverage, 1.0);
     }
+
+    #[test]
+    #[ignore]
+    fn measure_lexical_bridge_scaling_500_2000_5000() {
+        let embedder = LocalHashProjectionEmbedder::default();
+        let filler_words: String = (0..115)
+            .map(|w| format!("token{} ", (w * 37) % 1000))
+            .collect();
+        let sample_queries = [
+            "billing deterministic checkpointing backpressure",
+            "security sequence numbers threshold",
+            "storage workflows operational runbook",
+            "sync cross-domain policies worker",
+            "search module latency queue depth",
+        ];
+
+        for page_count in [500usize, 2000usize, 5000usize] {
+            let temp = tempfile::tempdir().unwrap();
+            let space_root = temp.path().join("scale-bridge");
+            let db_path = temp.path().join("scale-bridge.sqlite");
+            fs::create_dir_all(&space_root).unwrap();
+            let domains = ["billing", "security", "storage", "sync", "search"];
+            for i in 0..page_count {
+                let dom = domains[i % domains.len()];
+                let p = space_root.join(format!("{dom}/p-{i:05}.md"));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                let rare = format!("subsystem-{:04}", i / 2);
+                let body = format!(
+                    "---\ntype: Note\ntitle: \"{dom} Page {i:05}\"\nstatus: active\n---\n\n\
+                     # {dom} Page {i:05}\n\n\
+                     ## Section One\n\n{dom} deterministic checkpointing {rare} {filler_words}\n\n\
+                     ## Section Two\n\n{dom} sequence numbers threshold {filler_words}\n\n\
+                     ## Section Three\n\n{dom} workflows operational runbook {filler_words}\n\n\
+                     ## Section Four\n\n{dom} policies worker queue depth {filler_words}\n"
+                );
+                fs::write(&p, body).unwrap();
+            }
+
+            let mut conn = open_wal_db(&db_path).unwrap();
+            knowledge_index::rebuild_space_with_embedder(&mut conn, "sb", &space_root, &embedder)
+                .unwrap();
+
+            for (label, use_bridge, limit) in [
+                ("bridge_off", false, 4usize),
+                ("bridge_on_lim1", true, 1usize),
+                ("bridge_on_lim4", true, 4usize),
+                ("bridge_on_lim10", true, 10usize),
+            ] {
+                let opts = HybridSearchOptions {
+                    use_lexical_bridge: Some(use_bridge),
+                    bridge_term_limit: Some(limit),
+                    ..Default::default()
+                };
+                // Warm-up
+                let _ = knowledge_index::hybrid_search_with_embedder(
+                    &conn,
+                    "sb",
+                    &space_root,
+                    sample_queries[0],
+                    &opts,
+                    &embedder,
+                )
+                .unwrap();
+
+                let t0 = Instant::now();
+                let n = 20usize;
+                for k in 0..n {
+                    let q = sample_queries[k % sample_queries.len()];
+                    let _ = knowledge_index::hybrid_search_with_embedder(
+                        &conn,
+                        "sb",
+                        &space_root,
+                        q,
+                        &opts,
+                        &embedder,
+                    )
+                    .unwrap();
+                }
+                let mean_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                println!("pages={page_count:5} | {label:16} | mean={mean_ms:.2} ms");
+            }
+        }
+    }
 }
