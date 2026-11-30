@@ -182,7 +182,6 @@ def main() -> None:
         "reference_targets": {
             "paper_llama33_70b_standard_rag_em": 0.3260,
             "paper_llama33_70b_madam_rag_em": 0.3440,
-            "lumimax_claimed_score": 0.4529,
         },
         "api_stats": client.stats,
         "methods": summary_methods,

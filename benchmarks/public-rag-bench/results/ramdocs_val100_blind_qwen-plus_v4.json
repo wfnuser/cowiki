@@ -1,18 +1,17 @@
 {
   "benchmark": "RAMDocs",
-  "generated_at_utc": "2026-11-28T16:27:57.395515+00:00",
+  "generated_at_utc": "2026-11-30T09:35:22.928618+00:00",
   "slice": "ramdocs_val100",
   "model": "qwen-plus",
   "reference_targets": {
     "paper_llama33_70b_standard_rag_em": 0.326,
-    "paper_llama33_70b_madam_rag_em": 0.344,
-    "lumimax_claimed_score": 0.4529
+    "paper_llama33_70b_madam_rag_em": 0.344
   },
   "api_stats": {
     "api_calls": 0,
-    "cache_hits": 300,
-    "prompt_tokens": 351464,
-    "completion_tokens": 65048
+    "cache_hits": 588,
+    "prompt_tokens": 659026,
+    "completion_tokens": 145732
   },
   "methods": {
     "baseline_standard_rag": {
@@ -44,6 +43,21 @@
       "avg_llm_calls": 2.0,
       "api_errors": 0,
       "wall_time_sec": 0.08
+    },
+    "cowiki_compiled_arbiter_v5": {
+      "n": 100,
+      "EM_strict": 0.5,
+      "EM_paper": 0.51,
+      "Precision": 0.8482,
+      "Recall": 0.7967,
+      "F1": 0.8021,
+      "MisinfoLeakRate": 0.14,
+      "FullGoldRecallRate": 0.6,
+      "avg_prompt_tokens": 3075.6,
+      "avg_completion_tokens": 806.8,
+      "avg_llm_calls": 2.88,
+      "api_errors": 0,
+      "wall_time_sec": 0.07
     }
   }
 }

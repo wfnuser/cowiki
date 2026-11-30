@@ -172,7 +172,6 @@ def main() -> None:
         "dense_build_ms": round(dense_build_ms, 2) if dense_build_ms is not None else None,
         "reference_targets": {
             "paper_best_dense_rerank_hits10": 0.7467,
-            "lumimax_claimed_hits10": 0.9295,
         },
         "api_stats": client.stats if client else None,
         "methods": results_by_method,

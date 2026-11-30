@@ -5,8 +5,7 @@
   "model": "qwen-max",
   "reference_targets": {
     "paper_llama33_70b_standard_rag_em": 0.326,
-    "paper_llama33_70b_madam_rag_em": 0.344,
-    "lumimax_claimed_score": 0.4529
+    "paper_llama33_70b_madam_rag_em": 0.344
   },
   "api_stats": {
     "api_calls": 199,

@@ -1,17 +1,16 @@
 {
   "benchmark": "MultiHop-RAG",
-  "generated_at_utc": "2026-11-27T14:05:47.757733+00:00",
+  "generated_at_utc": "2026-11-30T09:37:11.068894+00:00",
   "slice": "multihop_val100",
   "corpus_articles": 609,
   "total_chunks": 6203,
   "max_chunk_tokens_limit": 256,
   "max_chunk_tokens_observed": 256,
   "graph_entities": 13897,
-  "index_build_ms": 1342.1,
-  "dense_build_ms": 713.8,
+  "index_build_ms": 1806.93,
+  "dense_build_ms": 742.27,
   "reference_targets": {
-    "paper_best_dense_rerank_hits10": 0.7467,
-    "lumimax_claimed_hits10": 0.9295
+    "paper_best_dense_rerank_hits10": 0.7467
   },
   "api_stats": {
     "api_calls": 0,
@@ -60,8 +59,8 @@
           "EvidenceRecall@10": 0.4773
         }
       },
-      "avg_query_latency_ms": 5.36,
-      "p95_query_latency_ms": 7.82,
+      "avg_query_latency_ms": 5.45,
+      "p95_query_latency_ms": 7.57,
       "wall_time_sec": 0.54
     },
     "bm25_okf_meta": {
@@ -104,9 +103,53 @@
           "EvidenceRecall@10": 0.4773
         }
       },
-      "avg_query_latency_ms": 5.7,
-      "p95_query_latency_ms": 7.64,
-      "wall_time_sec": 0.57
+      "avg_query_latency_ms": 5.93,
+      "p95_query_latency_ms": 7.8,
+      "wall_time_sec": 0.59
+    },
+    "bm25_okf_lexical_bridge": {
+      "valid_queries": 88,
+      "Hits@10": 0.8864,
+      "Hits@4": 0.7841,
+      "MAP@10": 0.3335,
+      "MRR@10": 0.6529,
+      "AllGold@10": 0.3068,
+      "AllGold@4": 0.1591,
+      "EvidenceRecall@10": 0.5881,
+      "EvidenceRecall@4": 0.4489,
+      "avg_top10_tokens": 2320.1,
+      "by_question_type": {
+        "comparison_query": {
+          "n": 34,
+          "Hits@10": 0.9412,
+          "Hits@4": 0.8529,
+          "MAP@10": 0.4219,
+          "MRR@10": 0.7348,
+          "AllGold@10": 0.4706,
+          "EvidenceRecall@10": 0.7255
+        },
+        "inference_query": {
+          "n": 32,
+          "Hits@10": 0.875,
+          "Hits@4": 0.6875,
+          "MAP@10": 0.2426,
+          "MRR@10": 0.5409,
+          "AllGold@10": 0.2188,
+          "EvidenceRecall@10": 0.5182
+        },
+        "temporal_query": {
+          "n": 22,
+          "Hits@10": 0.8182,
+          "Hits@4": 0.8182,
+          "MAP@10": 0.329,
+          "MRR@10": 0.6894,
+          "AllGold@10": 0.1818,
+          "EvidenceRecall@10": 0.4773
+        }
+      },
+      "avg_query_latency_ms": 9.88,
+      "p95_query_latency_ms": 11.91,
+      "wall_time_sec": 0.99
     },
     "bm25_okf_ppr_slots": {
       "valid_queries": 88,
@@ -148,9 +191,9 @@
           "EvidenceRecall@10": 0.5606
         }
       },
-      "avg_query_latency_ms": 27.2,
-      "p95_query_latency_ms": 41.38,
-      "wall_time_sec": 2.72
+      "avg_query_latency_ms": 27.87,
+      "p95_query_latency_ms": 42.91,
+      "wall_time_sec": 2.79
     },
     "hybrid_dense_ppr": {
       "valid_queries": 88,
@@ -192,9 +235,9 @@
           "EvidenceRecall@10": 0.5985
         }
       },
-      "avg_query_latency_ms": 327.18,
-      "p95_query_latency_ms": 456.67,
-      "wall_time_sec": 5.49
+      "avg_query_latency_ms": 440.58,
+      "p95_query_latency_ms": 627.13,
+      "wall_time_sec": 5.62
     },
     "hybrid_dense_ppr_rerank": {
       "valid_queries": 88,
@@ -236,9 +279,9 @@
           "EvidenceRecall@10": 0.6894
         }
       },
-      "avg_query_latency_ms": 329.05,
-      "p95_query_latency_ms": 462.8,
-      "wall_time_sec": 5.52
+      "avg_query_latency_ms": 441.97,
+      "p95_query_latency_ms": 594.46,
+      "wall_time_sec": 5.62
     },
     "hybrid_multihop_decomposed_rerank": {
       "valid_queries": 88,
@@ -280,9 +323,9 @@
           "EvidenceRecall@10": 0.6364
         }
       },
-      "avg_query_latency_ms": 820.98,
-      "p95_query_latency_ms": 1160.98,
-      "wall_time_sec": 13.83
+      "avg_query_latency_ms": 1125.22,
+      "p95_query_latency_ms": 1576.12,
+      "wall_time_sec": 14.15
     },
     "hybrid_dual_rerank_fusion": {
       "valid_queries": 88,
@@ -324,9 +367,9 @@
           "EvidenceRecall@10": 0.6212
         }
       },
-      "avg_query_latency_ms": 1122.94,
-      "p95_query_latency_ms": 1421.09,
-      "wall_time_sec": 18.9
+      "avg_query_latency_ms": 1617.22,
+      "p95_query_latency_ms": 2279.57,
+      "wall_time_sec": 20.54
     }
   }
 }
