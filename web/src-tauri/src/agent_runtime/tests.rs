@@ -1171,6 +1171,10 @@ fn acp_signed_out_and_old_protocols_are_reported() {
     {
         let error = failed.error.clone().unwrap_or_default();
         assert!(error.contains("Grok is not signed in"), "{error}");
+        assert!(
+            error.contains("Agent menu"),
+            "an agent that can sign in still points at the menu: {error}"
+        );
     }
 
     harness.scenario("old-protocol");
@@ -1183,6 +1187,66 @@ fn acp_signed_out_and_old_protocols_are_reported() {
     assert!(
         harness.sent("session/new").len() == 1,
         "no session on an unsupported protocol"
+    );
+}
+
+#[test]
+fn kimi_session_start_names_the_terminal_login() {
+    let harness = Harness::new("terminal-auth-signed-out");
+    let id = harness.create(AgentKind::Kimi, AgentMode::Live, None);
+    harness.runtime.send(&id, "hi").unwrap();
+    let failed = harness.settled(&id);
+    let error = failed.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("Run `kimi login` in a terminal, then send the message again."),
+        "{error}"
+    );
+    assert!(
+        !error.contains("Agent menu"),
+        "Kimi has no Sign in button: {error}"
+    );
+}
+
+#[test]
+fn terminal_sign_in_names_the_command_to_run() {
+    let sign_in = |method: Value| {
+        super::acp::terminal_sign_in(
+            AgentKind::Kimi,
+            &serde_json::json!({ "authMethods": [method] }),
+        )
+    };
+    // The command the agent declares wins, with its args.
+    assert_eq!(
+        sign_in(serde_json::json!({
+            "id": "login", "type": "terminal", "args": ["--login"],
+            "_meta": {"terminal-auth": {"command": "kimi", "args": ["login", " "]}},
+        })),
+        Some("kimi login".into())
+    );
+    // Without it, the agent's own binary runs the method args, without the
+    // `acp` subcommand CoWiki launches it with.
+    let fallback = Some("kimi --login".to_string());
+    assert_eq!(
+        sign_in(serde_json::json!({"id": "login", "type": "terminal", "args": ["--login"]})),
+        fallback
+    );
+    // `terminal-auth` without a command, or with a blank one, falls back too.
+    for meta in [
+        serde_json::json!({"args": ["login"]}),
+        serde_json::json!({"command": "  ", "args": ["login"]}),
+    ] {
+        assert_eq!(
+            sign_in(serde_json::json!({
+                "id": "login", "type": "terminal", "args": ["--login"],
+                "_meta": {"terminal-auth": meta},
+            })),
+            fallback
+        );
+    }
+    // No terminal method, no command.
+    assert_eq!(
+        sign_in(serde_json::json!({"id": "oauth", "type": "agent"})),
+        None
     );
 }
 

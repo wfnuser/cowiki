@@ -643,10 +643,11 @@ button.view-row:hover { background: var(--color-bg-hover); }
   --shadow-dialog: 0 24px 64px rgba(29, 28, 26, 0.22), 0 4px 16px rgba(29, 28, 26, 0.10);
   /* Menus, selects and popovers. */
   --shadow-popover: 0 8px 24px rgba(29, 28, 26, 0.12), 0 1px 3px rgba(29, 28, 26, 0.06);
-  /* A card that floats over content (approval cards, a study card). */
+  /* A card that floats over content (approval cards, the composer on focus, a study card). */
   --shadow-card: 0 2px 10px rgba(29, 28, 26, 0.06);
   /* A raised chip on a sunk track (segmented controls). */
   --shadow-chip: 0 1px 2px rgba(29, 28, 26, 0.08);
+  /* A card at rest on the page (the Agent composer). */
   --shadow-rest: 0 1px 2px rgba(29, 28, 26, 0.04);
 
   /* Sidebar */

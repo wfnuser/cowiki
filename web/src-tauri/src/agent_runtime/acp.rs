@@ -96,22 +96,26 @@ pub fn terminal_sign_in(agent: AgentKind, initialized: &Value) -> Option<String>
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>()
     };
-    let command = match method.pointer("/_meta/terminal-auth") {
-        Some(meta) => meta.get("command").and_then(Value::as_str).map(|command| {
+    let declared = method
+        .pointer("/_meta/terminal-auth/command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(|command| {
             let mut parts = vec![command.to_string()];
-            parts.extend(words(meta.get("args")));
+            parts.extend(words(method.pointer("/_meta/terminal-auth/args")));
             parts
-        }),
-        None => launch_args(agent).map(|(args, _)| {
-            let mut parts = vec![agent.command().to_string()];
-            parts.extend(args.into_iter().map(ToOwned::to_owned));
-            parts.extend(words(method.get("args")));
-            parts
-        }),
-    }?;
+        });
+    let command = declared.unwrap_or_else(|| {
+        let mut parts = vec![agent.command().to_string()];
+        parts.extend(words(method.get("args")));
+        parts
+    });
     Some(command.join(" "))
 }
 
@@ -232,8 +236,17 @@ fn handshake(
         })?;
     check_initialize(&initialized).map_err(OpenError::Incompatible)?;
     let cwd = config.launch.cwd.to_string_lossy().into_owned();
+    // A terminal-only method (Kimi) has no Sign in button, so name the
+    // command to run, as the readiness probe does.
+    let terminal_only = terminal_sign_in(config.agent, &initialized)
+        .filter(|_| sign_in_method(&initialized).is_none());
     let signed_out = |error: &RpcError| {
-        is_auth_required(error).then(|| OpenError::SignedOut(format!("{label} is not signed in")))
+        is_auth_required(error).then(|| match &terminal_only {
+            Some(command) => OpenError::NeedsTerminalSignIn(format!(
+                "{label} is not signed in. Run `{command}` in a terminal, then send the message again."
+            )),
+            None => OpenError::SignedOut(format!("{label} is not signed in")),
+        })
     };
     let append_system_prompt = initialized
         .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")

@@ -262,9 +262,9 @@ one muted line, then *Continue with GitHub* (ink) and *Continue locally*
   its handshake (Codex `model/list`, Claude Code `initialize`, ACP
   `modelState` / `session/new`); CoWiki never adds its own list. A change applies from the
   next message, and new sessions start with the Agent and model used last.
-- The Agent conversation input skips the accent focus outline (user decision
-  2026-11-30). Hover and focus only darken the card border to
-  `--color-border-hover`.
+- The Agent conversation input skips the accent focus outline. Its card
+  rests on `--shadow-rest` and lifts to `--shadow-card` on focus; hover and
+  focus darken the border to `--color-border-hover`.
 
 ## Form controls
 

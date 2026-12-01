@@ -77,6 +77,9 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     SignedOut(String),
+    /// Signed out, and only a command run in a terminal signs in (Kimi).
+    /// The message names that command; there is no Sign in button.
+    NeedsTerminalSignIn(String),
     /// The saved thread/session no longer exists; nothing was created.
     ThreadMissing(String),
     /// Local settings would widen the permission boundary.
@@ -89,6 +92,7 @@ impl OpenError {
     pub fn message(&self) -> &str {
         match self {
             Self::SignedOut(message)
+            | Self::NeedsTerminalSignIn(message)
             | Self::ThreadMissing(message)
             | Self::Unsafe(message)
             | Self::Incompatible(message)
