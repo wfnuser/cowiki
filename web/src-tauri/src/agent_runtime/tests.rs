@@ -878,6 +878,8 @@ fn sessions_are_bound_to_their_space_and_change() {
         AgentKind::Grok,
         AgentKind::OpenCode,
         AgentKind::Hermes,
+        AgentKind::Cursor,
+        AgentKind::Kimi,
     ] {
         assert!(
             super::registry::native_protocol(agent).is_some(),
@@ -887,6 +889,14 @@ fn sessions_are_bound_to_their_space_and_change() {
     assert_eq!(
         super::acp::launch_args(AgentKind::Antigravity),
         Some((vec!["acp", "--sandbox"], vec![]))
+    );
+    assert_eq!(
+        super::acp::launch_args(AgentKind::Cursor),
+        Some((vec!["acp"], vec![]))
+    );
+    assert_eq!(
+        super::acp::launch_args(AgentKind::Kimi),
+        Some((vec!["acp"], vec![]))
     );
     assert!(harness
         .runtime
@@ -1010,6 +1020,7 @@ fn acp_probe_discovers_session_models_closes_probe_session_and_detects_signed_ou
         "probe should close its temporary ACP session: {log_text}"
     );
 
+    let base_for_terminal = base.clone();
     let log_auth = temp.path().join("probe-auth.log");
     let rpc_auth = spawn_fake("antigravity-signed-out", &log_auth);
     let signed_out = probe_acp_rpc(
@@ -1028,6 +1039,31 @@ fn acp_probe_discovers_session_models_closes_probe_session_and_detects_signed_ou
         .as_deref()
         .unwrap_or_default()
         .contains("not signed in"));
+
+    let log_terminal = temp.path().join("probe-terminal.log");
+    let rpc_terminal = spawn_fake("terminal-auth-signed-out", &log_terminal);
+    let terminal = probe_acp_rpc(
+        AgentKind::Kimi,
+        "Kimi",
+        &rpc_terminal,
+        &[],
+        &probe_cwd,
+        NativeReadiness {
+            agent: AgentKind::Kimi,
+            ..base_for_terminal
+        },
+    );
+    let _ = rpc_terminal.shutdown(Duration::from_millis(500));
+    assert_eq!(terminal.status, NativeStatus::SignedOut);
+    assert!(
+        !terminal.can_sign_in,
+        "a terminal auth method cannot run through `authenticate`"
+    );
+    assert!(terminal
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Run `kimi login` in a terminal"));
 }
 
 #[test]
@@ -1050,6 +1086,19 @@ fn acp_streams_messages_tools_and_plan() {
     assert_eq!(initialize["protocolVersion"], 1);
     assert_eq!(initialize["clientCapabilities"]["terminal"], false);
     assert_eq!(harness.log()[0]["jsonrpc"], "2.0");
+}
+
+#[test]
+fn cursor_and_kimi_run_sidebar_sessions_over_acp() {
+    for agent in [AgentKind::Cursor, AgentKind::Kimi] {
+        let harness = Harness::new("normal");
+        let id = harness.create(agent, AgentMode::Live, None);
+        harness.runtime.send(&id, "hi").unwrap();
+        let done = harness.wait(&id, "the ACP turn", |snapshot| {
+            snapshot.status == AgentStatus::Idle && assistant_text(snapshot).contains("from ACP")
+        });
+        assert_eq!(done.thread_id.as_deref(), Some("acp-1"), "{agent:?}");
+    }
 }
 
 #[test]
@@ -1122,6 +1171,10 @@ fn acp_signed_out_and_old_protocols_are_reported() {
     {
         let error = failed.error.clone().unwrap_or_default();
         assert!(error.contains("Grok is not signed in"), "{error}");
+        assert!(
+            error.contains("Agent menu"),
+            "an agent that can sign in still points at the menu: {error}"
+        );
     }
 
     harness.scenario("old-protocol");
@@ -1134,6 +1187,66 @@ fn acp_signed_out_and_old_protocols_are_reported() {
     assert!(
         harness.sent("session/new").len() == 1,
         "no session on an unsupported protocol"
+    );
+}
+
+#[test]
+fn kimi_session_start_names_the_terminal_login() {
+    let harness = Harness::new("terminal-auth-signed-out");
+    let id = harness.create(AgentKind::Kimi, AgentMode::Live, None);
+    harness.runtime.send(&id, "hi").unwrap();
+    let failed = harness.settled(&id);
+    let error = failed.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("Run `kimi login` in a terminal, then send the message again."),
+        "{error}"
+    );
+    assert!(
+        !error.contains("Agent menu"),
+        "Kimi has no Sign in button: {error}"
+    );
+}
+
+#[test]
+fn terminal_sign_in_names_the_command_to_run() {
+    let sign_in = |method: Value| {
+        super::acp::terminal_sign_in(
+            AgentKind::Kimi,
+            &serde_json::json!({ "authMethods": [method] }),
+        )
+    };
+    // The command the agent declares wins, with its args.
+    assert_eq!(
+        sign_in(serde_json::json!({
+            "id": "login", "type": "terminal", "args": ["--login"],
+            "_meta": {"terminal-auth": {"command": "kimi", "args": ["login", " "]}},
+        })),
+        Some("kimi login".into())
+    );
+    // Without it, the agent's own binary runs the method args, without the
+    // `acp` subcommand CoWiki launches it with.
+    let fallback = Some("kimi --login".to_string());
+    assert_eq!(
+        sign_in(serde_json::json!({"id": "login", "type": "terminal", "args": ["--login"]})),
+        fallback
+    );
+    // `terminal-auth` without a command, or with a blank one, falls back too.
+    for meta in [
+        serde_json::json!({"args": ["login"]}),
+        serde_json::json!({"command": "  ", "args": ["login"]}),
+    ] {
+        assert_eq!(
+            sign_in(serde_json::json!({
+                "id": "login", "type": "terminal", "args": ["--login"],
+                "_meta": {"terminal-auth": meta},
+            })),
+            fallback
+        );
+    }
+    // No terminal method, no command.
+    assert_eq!(
+        sign_in(serde_json::json!({"id": "oauth", "type": "agent"})),
+        None
     );
 }
 
@@ -1523,6 +1636,8 @@ fn real_cli_probes() {
         AgentKind::OpenCode,
         AgentKind::Hermes,
         AgentKind::Antigravity,
+        AgentKind::Cursor,
+        AgentKind::Kimi,
     ] {
         let readiness = super::auth::probe(agent);
         println!("{agent:?}: {}", serde_json::to_string(&readiness).unwrap());

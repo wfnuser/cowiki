@@ -1,4 +1,4 @@
-export type AgentKind = 'codex' | 'claude' | 'grok' | 'antigravity' | 'opencode' | 'hermes';
+export type AgentKind = 'codex' | 'claude' | 'grok' | 'antigravity' | 'opencode' | 'hermes' | 'cursor' | 'kimi';
 
 type AgentDefinition = {
   displayName: string;
@@ -13,6 +13,8 @@ export const SUPPORTED_AGENTS: readonly AgentKind[] = [
   'grok',
   'opencode',
   'hermes',
+  'cursor',
+  'kimi',
 ];
 
 const AGENT_DEFINITIONS: Record<AgentKind, AgentDefinition> = {
@@ -22,6 +24,8 @@ const AGENT_DEFINITIONS: Record<AgentKind, AgentDefinition> = {
   grok: { displayName: 'Grok', providerName: 'xAI', command: 'grok' },
   opencode: { displayName: 'OpenCode', providerName: 'Open source', command: 'opencode' },
   hermes: { displayName: 'Hermes Agent', providerName: 'Nous Research', command: 'hermes' },
+  cursor: { displayName: 'Cursor', providerName: 'Cursor', command: 'cursor-agent' },
+  kimi: { displayName: 'Kimi', providerName: 'Moonshot', command: 'kimi' },
 };
 
 export function isAgentKind(value: unknown): value is AgentKind {

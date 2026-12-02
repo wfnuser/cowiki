@@ -38,6 +38,8 @@ pub enum AgentKind {
     Antigravity,
     OpenCode,
     Hermes,
+    Cursor,
+    Kimi,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -65,6 +67,10 @@ impl AgentKind {
             Self::Antigravity => "agy",
             Self::OpenCode => "opencode",
             Self::Hermes => "hermes",
+            // Cursor installs the same binary as `agent` and `cursor-agent`;
+            // only the second name is unambiguous on PATH.
+            Self::Cursor => "cursor-agent",
+            Self::Kimi => "kimi",
         }
     }
 }
@@ -422,6 +428,7 @@ fn terminal_create_blocking(
     )?;
     let space = local_engine.find_space(&request.space_slug)?;
     validate_initial_command(request.agent, request.initial_command.as_deref())?;
+    validate_terminal_agent(request.agent)?;
     if request.intent == TerminalIntent::Login
         && (request.agent != AgentKind::Codex || request.mode != TerminalMode::Live)
     {
@@ -655,6 +662,18 @@ fn build_agent_command(
             shell_command: format!("exec {agent_command} chat"),
             environment: vec![(HERMES_EPHEMERAL_SYSTEM_PROMPT_ENV, prompt)],
         },
+        // Without `--print`, a positional prompt is the first message of an
+        // interactive session, as with Codex.
+        AgentKind::Cursor => AgentLaunchCommand {
+            shell_command: format!("exec {agent_command} \"${AGENT_PROMPT_ENV}\""),
+            environment: prompt_environment(),
+        },
+        // `validate_terminal_agent` refuses Kimi before this point: it has no
+        // interactive initial prompt to carry the Space protocol.
+        AgentKind::Kimi => AgentLaunchCommand {
+            shell_command: format!("exec {agent_command}"),
+            environment: Vec::new(),
+        },
     }
 }
 
@@ -711,6 +730,8 @@ pub(crate) fn agent_display_name(agent: AgentKind) -> &'static str {
         AgentKind::Antigravity => "Antigravity CLI",
         AgentKind::OpenCode => "OpenCode",
         AgentKind::Hermes => "Hermes Agent",
+        AgentKind::Cursor => "Cursor",
+        AgentKind::Kimi => "Kimi",
     }
 }
 
@@ -1298,6 +1319,18 @@ fn validate_initial_command(agent: AgentKind, initial_command: Option<&str>) -> 
     Ok(())
 }
 
+/// Every terminal Agent starts with CoWiki's Space protocol; Kimi has no way
+/// to take it at launch, so it runs only in the Agent sidebar.
+fn validate_terminal_agent(agent: AgentKind) -> Result<(), String> {
+    if agent == AgentKind::Kimi {
+        return Err(format!(
+            "{} runs in the Agent sidebar only",
+            agent_display_name(agent)
+        ));
+    }
+    Ok(())
+}
+
 fn normalized_pty_size(cols: Option<u16>, rows: Option<u16>) -> PtySize {
     PtySize {
         cols: cols.unwrap_or(DEFAULT_COLS).clamp(MIN_COLS, MAX_COLS),
@@ -1372,9 +1405,9 @@ mod tests {
     use super::{
         build_agent_command, ensure_antigravity_mcp_config, normalized_pty_size, probe_agent_in,
         resolve_agent_executable_from_lookup, resolve_agent_executable_in, resolve_terminal_cwd,
-        validate_initial_command, validate_session_id, validate_task_prompt, AgentKind,
-        AgentReadinessStatus, TerminalIdentity, TerminalIntent, TerminalMode, TerminalState,
-        MAX_TASK_PROMPT_BYTES,
+        validate_initial_command, validate_session_id, validate_task_prompt,
+        validate_terminal_agent, AgentKind, AgentReadinessStatus, TerminalIdentity, TerminalIntent,
+        TerminalMode, TerminalState, MAX_TASK_PROMPT_BYTES,
     };
     #[cfg(unix)]
     use super::{TerminalPhase, TerminalSession};
@@ -1400,6 +1433,11 @@ mod tests {
         assert!(validate_initial_command(AgentKind::Antigravity, Some("agy")).is_ok());
         assert!(validate_initial_command(AgentKind::OpenCode, Some("opencode")).is_ok());
         assert!(validate_initial_command(AgentKind::Hermes, Some("hermes")).is_ok());
+        assert!(validate_initial_command(AgentKind::Cursor, Some("cursor-agent")).is_ok());
+        assert!(validate_initial_command(AgentKind::Cursor, Some("agent")).is_err());
+        assert!(validate_initial_command(AgentKind::Kimi, Some("kimi")).is_ok());
+        assert!(validate_terminal_agent(AgentKind::Cursor).is_ok());
+        assert!(validate_terminal_agent(AgentKind::Kimi).is_err());
         assert!(validate_initial_command(AgentKind::Codex, Some("rm -rf ~")).is_err());
     }
 

@@ -90,6 +90,21 @@ lines.on('line', async (line) => {
           authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
         } });
       }
+      if (scenario === 'terminal-auth-signed-out') {
+        // Shaped like `kimi acp` (Kimi Code CLI 2.8.1).
+        return send({ id, result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+          authMethods: [{
+            id: 'login',
+            type: 'terminal',
+            name: 'Login with Kimi account',
+            args: ['--login'],
+            env: {},
+            _meta: { 'terminal-auth': { type: 'terminal', command: 'kimi', args: ['login'], env: {} } },
+          }],
+        } });
+      }
       return send({ id, result: {
         protocolVersion: scenario === 'old-protocol' ? 0 : 1,
         agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
@@ -97,7 +112,7 @@ lines.on('line', async (line) => {
         _meta: { modelState: { currentModelId: 'fake-model' } },
       } });
     case 'session/new':
-      if (scenario === 'auth' || scenario === 'antigravity-signed-out') {
+      if (scenario === 'auth' || scenario === 'antigravity-signed-out' || scenario === 'terminal-auth-signed-out') {
         return send({ id, error: { code: -32000, message: 'Authentication required', data: 'no auth method id provided' } });
       }
       if (process.env.HERMES_EPHEMERAL_SYSTEM_PROMPT) {

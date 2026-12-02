@@ -1,7 +1,7 @@
 //! Agent Client Protocol (ACP v1) adapter over stdio. Used for Antigravity
 //! CLI (`agy acp --sandbox`, checked against 1.5.14), Grok (`grok agent stdio`,
-//! checked against Grok Build 1.0.67), OpenCode (`opencode acp`), and Hermes
-//! Agent (`hermes acp`).
+//! checked against Grok Build 1.0.67), OpenCode (`opencode acp`), Hermes
+//! Agent (`hermes acp`), Cursor (`cursor-agent acp`), and Kimi Code (`kimi acp`).
 
 use super::contract::{AgentApproval, ApprovalKind, ToolKind, ToolStatus};
 use super::permissions::acp_option;
@@ -44,6 +44,8 @@ pub fn launch_args(agent: AgentKind) -> Option<AcpLaunch> {
         AgentKind::Antigravity => Some((vec!["acp", "--sandbox"], vec![])),
         AgentKind::OpenCode => Some((vec!["acp"], vec![])),
         AgentKind::Hermes => Some((vec!["acp"], vec![])),
+        AgentKind::Cursor => Some((vec!["acp"], vec![])),
+        AgentKind::Kimi => Some((vec!["acp"], vec![])),
         _ => None,
     }
 }
@@ -67,6 +69,54 @@ pub fn check_initialize(result: &Value) -> Result<(), String> {
         )),
         None => Err("this agent did not report an ACP protocol version".into()),
     }
+}
+
+fn auth_methods(initialized: &Value) -> impl Iterator<Item = &Value> {
+    initialized
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The first auth method CoWiki can run through `authenticate`. A `terminal`
+/// method (Kimi Code) only works when the client runs it in a terminal.
+pub fn sign_in_method(initialized: &Value) -> Option<&str> {
+    auth_methods(initialized)
+        .find(|method| method.get("type").and_then(Value::as_str) != Some("terminal"))
+        .and_then(|method| method.get("id").and_then(Value::as_str))
+}
+
+/// The command a `terminal` auth method asks the person to run themselves.
+pub fn terminal_sign_in(agent: AgentKind, initialized: &Value) -> Option<String> {
+    let method = auth_methods(initialized)
+        .find(|method| method.get("type").and_then(Value::as_str) == Some("terminal"))?;
+    let words = |args: Option<&Value>| {
+        args.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let declared = method
+        .pointer("/_meta/terminal-auth/command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(|command| {
+            let mut parts = vec![command.to_string()];
+            parts.extend(words(method.pointer("/_meta/terminal-auth/args")));
+            parts
+        });
+    let command = declared.unwrap_or_else(|| {
+        let mut parts = vec![agent.command().to_string()];
+        parts.extend(words(method.get("args")));
+        parts
+    });
+    Some(command.join(" "))
 }
 
 pub fn is_auth_required(error: &RpcError) -> bool {
@@ -186,8 +236,17 @@ fn handshake(
         })?;
     check_initialize(&initialized).map_err(OpenError::Incompatible)?;
     let cwd = config.launch.cwd.to_string_lossy().into_owned();
+    // A terminal-only method (Kimi) has no Sign in button, so name the
+    // command to run, as the readiness probe does.
+    let terminal_only = terminal_sign_in(config.agent, &initialized)
+        .filter(|_| sign_in_method(&initialized).is_none());
     let signed_out = |error: &RpcError| {
-        is_auth_required(error).then(|| OpenError::SignedOut(format!("{label} is not signed in")))
+        is_auth_required(error).then(|| match &terminal_only {
+            Some(command) => OpenError::NeedsTerminalSignIn(format!(
+                "{label} is not signed in. Run `{command}` in a terminal, then send the message again."
+            )),
+            None => OpenError::SignedOut(format!("{label} is not signed in")),
+        })
     };
     let append_system_prompt = initialized
         .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
