@@ -32,6 +32,15 @@ bugfix/*   ──PR──▶ dev ──PR──▶ main (release)
 - Rust stable
 - Platform dependencies required by Tauri 2
 - Xcode Command Line Tools when building on macOS
+- MSVC C++ Build Tools, Windows SDK, and WebView2 when building on Windows; see
+  [Windows setup and native validation](docs/windows-desktop.md)
+
+### Line endings
+
+`.gitattributes` keeps every text file LF in the repository so Windows and
+macOS builds see the same bytes. Do not commit CRLF files. A fixture that must
+keep its exact bytes (for example a `.cmd` shim used by tests) is marked
+`-text`, or generated at test runtime.
 
 ### Desktop app
 

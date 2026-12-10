@@ -7,6 +7,7 @@ node_modules/
 data/
 **/data/
 web/dist/
+web/installer/
 cowiki.conf
 
 .vscode

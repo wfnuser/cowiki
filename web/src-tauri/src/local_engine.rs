@@ -21,6 +21,10 @@ use crate::web_source::{self, WebSourceSnapshot};
 
 mod agent_changes;
 mod comments;
+
+/// Stable error code for a page or asset that does not exist. Messaging is
+/// localized by the OS, so the UI matches this code instead of parsing it.
+pub const NOT_FOUND_ERROR: &str = "cowiki:not_found";
 pub use crate::knowledge_index::{BrokenLink, HybridSearchOptions, HybridSearchResult, IndexStats};
 pub use crate::okf::OkfValidationReport;
 pub use agent_changes::AgentChange;
@@ -307,7 +311,25 @@ pub struct LocalEngine {
     /// Per-Space draft fingerprints for automatic checkpoints (memory only).
     auto_checkpoints: Arc<Mutex<HashMap<String, AutoCheckpointState>>>,
     auto_checkpoint_enabled: Arc<AtomicBool>,
+    /// Raw-byte snapshot cache: worktree root -> relative path -> written blob
+    /// plus the stat fingerprint it was read from. Unchanged files reuse their
+    /// blob instead of being read and hashed on every refresh (memory only).
+    snapshot_cache: SnapshotCache,
 }
+
+/// One cached raw-byte blob for a worktree file, keyed by its stat fingerprint.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedSnapshotFile {
+    blob: Oid,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    /// When the bytes were read. A file written within a timestamp tick of
+    /// this moment is treated as racy and re-read (same-tick edits can keep
+    /// both size and mtime).
+    recorded_at: std::time::SystemTime,
+}
+
+pub(super) type SnapshotCache = Arc<Mutex<HashMap<PathBuf, HashMap<PathBuf, CachedSnapshotFile>>>>;
 
 /// What the automatic checkpoint last saw in a Space's draft.
 #[derive(Debug, Clone, Copy)]
@@ -356,6 +378,7 @@ impl LocalEngine {
             mutation_lock: Arc::new(Mutex::new(())),
             auto_checkpoints: Arc::new(Mutex::new(HashMap::new())),
             auto_checkpoint_enabled: Arc::new(AtomicBool::new(true)),
+            snapshot_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         engine.prepare_registered_spaces()?;
         Ok(engine)
@@ -469,8 +492,7 @@ impl LocalEngine {
             Err(_) => {
                 let mut options = RepositoryInitOptions::new();
                 options.initial_head("main");
-                Repository::init_opts(&local_path, &options)
-                    .map_err(|e| format!("cannot initialize local Git repository: {e}"))?
+                Repository::init_opts(&local_path, &options).map_err(git_repository_error)?
             }
         };
         if portable_cloud_link_path(&local_path).is_file() {
@@ -1149,7 +1171,10 @@ impl LocalEngine {
             String::from_utf8(crate::html_assets::read_limited(&path)?)
                 .map_err(|e| e.to_string())?
         } else {
-            std::fs::read_to_string(&path).map_err(|e| e.to_string())?
+            std::fs::read_to_string(&path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => NOT_FOUND_ERROR.to_string(),
+                _ => error.to_string(),
+            })?
         };
         let title = if crate::html_assets::is_html(&path) {
             path.file_name()
@@ -2223,8 +2248,7 @@ fn commit_imported_copy(root: &Path, name: &str) -> Result<(), String> {
         Err(_) => {
             let mut options = RepositoryInitOptions::new();
             options.initial_head("main");
-            Repository::init_opts(root, &options)
-                .map_err(|e| format!("cannot initialize local Git repository: {e}"))?
+            Repository::init_opts(root, &options).map_err(git_repository_error)?
         }
     };
     let mut index = repo.index().map_err(|error| error.to_string())?;
@@ -2403,6 +2427,49 @@ struct MigrationBackup {
     directories: Vec<PathBuf>,
 }
 
+// Temporary snapshots represent filesystem bytes, independent of a user's Git
+// clean/smudge or core.autocrlf settings. The caller never writes this index.
+fn add_worktree_bytes_to_index(
+    repo: &Repository,
+    index: &mut git2::Index,
+    root: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    index
+        .add_path(relative)
+        .map_err(|error| error.to_string())?;
+    let mut entry = index
+        .get_path(relative, 0)
+        .ok_or("snapshot entry is missing")?;
+    if entry.mode & 0o170000 == 0o100000 {
+        let path = checked_space_path(root, relative)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = options.open(path).map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err("snapshot path is not a regular file".to_string());
+        }
+        // No hint path: libgit2 otherwise applies clean filters even to its
+        // create-from-disk API when the file happens to be in the worktree.
+        let mut writer = repo.blob_writer(None).map_err(|error| error.to_string())?;
+        std::io::copy(&mut file, &mut writer).map_err(|error| error.to_string())?;
+        entry.id = writer.commit().map_err(|error| error.to_string())?;
+        index.add(&entry).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn create_migration_backup(repo: &Repository, root: &Path) -> Result<MigrationBackup, String> {
     let original_index = std::fs::read(repo.path().join("index")).ok();
     // libgit2 caches the index per repository handle. Keep the scratch index
@@ -2435,9 +2502,7 @@ fn create_migration_backup(repo: &Repository, root: &Path) -> Result<MigrationBa
         if entry.file_type().is_dir() {
             directories.push(relative.to_path_buf());
         } else if entry.file_type().is_file() || entry.file_type().is_symlink() {
-            index
-                .add_path(relative)
-                .map_err(|error| error.to_string())?;
+            add_worktree_bytes_to_index(repo, &mut index, root, relative)?;
         }
     }
     let tree_id = index.write_tree().map_err(|error| error.to_string())?;
@@ -2479,7 +2544,8 @@ fn rollback_migration(
             CheckoutBuilder::new()
                 .force()
                 .remove_untracked(true)
-                .remove_ignored(true),
+                .remove_ignored(true)
+                .disable_filters(true),
         ),
     )
     .map_err(|error| error.to_string())?;
@@ -2686,6 +2752,19 @@ fn text_file_diff(
         additions,
         deletions,
     }
+}
+
+/// libgit2 on Windows rejects paths longer than MAX_PATH. Tell the person what
+/// to do instead of surfacing the raw `class=Filesystem` error.
+fn git_repository_error(error: git2::Error) -> String {
+    let text = error.to_string();
+    if text.contains("path too long") {
+        return "The Space folder path is too long for the embedded Git library. \
+                Windows keeps Git paths under 260 characters; move the Space to a shorter path \
+                and try again."
+            .to_string();
+    }
+    format!("cannot initialize local Git repository: {text}")
 }
 
 fn validate_slug(value: &str) -> Result<(), String> {
@@ -3197,13 +3276,124 @@ mod tests {
         assert!(recent.iter().all(|page| page.modified_at > 0));
         assert_eq!(engine.recent_pages("demo", 1).unwrap().len(), 1);
     }
-    use super::{sha256_file, CloudLink, LocalEngine};
+    use super::{sha256_file, CloudLink, LocalEngine, NOT_FOUND_ERROR};
     use git2::Repository;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::Path;
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn unicode_space_paths_survive_review_background_merge_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = temp.path().join("用户资料 & metadata");
+        let folder = temp.path().join("知识库 & Space (1)");
+        std::fs::create_dir_all(&folder).unwrap();
+        let engine = LocalEngine::open(&metadata).unwrap();
+        let space = engine
+            .add_space("知识库", "unicode-space", &folder)
+            .unwrap();
+        engine
+            .write_page(
+                &space.slug,
+                "中文笔记",
+                "# 中文笔记\n\nPortable evidence.\n",
+            )
+            .unwrap();
+        engine
+            .rename_path(&space.slug, "中文笔记.md", "分类/中文 笔记.md")
+            .unwrap();
+        assert_eq!(
+            engine.search_pages(&space.slug, "portable", 10).unwrap()[0].path,
+            "分类/中文 笔记.md"
+        );
+        engine.submit(&space.slug, &[]).unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        std::fs::write(
+            change.worktree_path.join("分类/中文 笔记.md"),
+            "# 中文笔记\n\nMerged evidence.\n",
+        )
+        .unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        engine.merge_agent_change(&space.slug, &change.id).unwrap();
+        assert!(std::fs::read_to_string(folder.join("分类/中文 笔记.md"))
+            .unwrap()
+            .contains("Merged evidence"));
+        drop(engine);
+        let reopened = LocalEngine::open(&metadata).unwrap();
+        assert_eq!(
+            reopened.find_space(&space.slug).unwrap().local_path,
+            folder.canonicalize().unwrap()
+        );
+        assert_eq!(
+            reopened.search_pages(&space.slug, "merged", 10).unwrap()[0].path,
+            "分类/中文 笔记.md"
+        );
+        reopened
+            .delete_path(&space.slug, "分类/中文 笔记.md")
+            .unwrap();
+        assert!(!folder.join("分类/中文 笔记.md").exists());
+    }
+
+    #[test]
+    fn missing_pages_report_the_stable_not_found_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = temp.path().join("metadata");
+        let folder = temp.path().join("space");
+        std::fs::create_dir_all(&folder).unwrap();
+        let engine = LocalEngine::open(&metadata).unwrap();
+        let space = engine.add_space("Space", "space", &folder).unwrap();
+        assert_eq!(
+            engine.get_page(&space.slug, "missing").unwrap_err(),
+            NOT_FOUND_ERROR
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_and_unc_paths_cannot_be_used_as_relative_content_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in [
+            r"C:\outside.md",
+            r"C:outside.md",
+            r"\\server\share\outside.md",
+            r"..\outside.md",
+            r"\outside.md",
+        ] {
+            assert!(super::ui_path(temp.path(), path).is_err(), "{path}");
+            assert!(super::safe_repo_path(path).is_err(), "{path}");
+        }
+        assert_eq!(
+            super::normalize_path(std::path::Path::new(r"分类\中文 笔记.md")),
+            "分类/中文 笔记.md"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_space_paths_report_a_clear_windows_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut folder = temp.path().to_path_buf();
+        for index in 0..15 {
+            folder = folder.join(format!("segment-{index:02}-padding"));
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(
+            folder.as_os_str().len() > 260,
+            "the fixture must exceed MAX_PATH: {}",
+            folder.display()
+        );
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let error = engine
+            .add_space("长路径", "long-path", &folder)
+            .expect_err("libgit2 rejects paths past MAX_PATH on Windows");
+        assert!(
+            error.contains("too long") && error.contains("shorter path"),
+            "the limit must be explained to the person: {error}"
+        );
+    }
 
     #[test]
     fn fresh_local_engine_waits_for_a_folder() {
@@ -4349,6 +4539,10 @@ mod tests {
         std::fs::create_dir_all(folder.join("sources")).unwrap();
         std::fs::write(folder.join("sources/raw.md"), [0xff, 0x00, 0xfe]).unwrap();
         let repo = git2::Repository::init(&folder).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new(".gitignore")).unwrap();
         index.add_path(std::path::Path::new("index.md")).unwrap();
@@ -4389,6 +4583,12 @@ mod tests {
         let malformed = "---\nokf_version: \"0.1\"\n---\n\n# Knowledge\n\n<!-- cowiki:generated-index:start -->\n";
         std::fs::write(folder.join("index.md"), malformed).unwrap();
 
+        git2::Repository::init(&folder)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
         assert!(engine.add_space("Knowledge", "knowledge", &folder).is_err());
         assert_eq!(
             std::fs::read_to_string(folder.join("sources/raw.md")).unwrap(),
@@ -4633,6 +4833,21 @@ mod tests {
         let folder = temp.path().join("notes");
         std::fs::create_dir_all(&folder).unwrap();
         let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        Repository::open(&folder)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        let crlf = "---\r\ntype: Note\r\n---\r\n\r\nKeep CRLF.\r\n";
+        std::fs::write(folder.join("crlf.md"), crlf).unwrap();
+        engine
+            .submit(&space.slug, &["crlf.md".to_string()])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("crlf.md")).unwrap(),
+            crlf
+        );
         std::fs::write(folder.join("draft.md"), "# Draft at dispatch\n").unwrap();
         let index_before = std::fs::read(folder.join(".git/index")).unwrap();
 
@@ -4652,6 +4867,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(change.worktree_path.join("draft.md")).unwrap(),
             "# Draft at dispatch\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(change.worktree_path.join("crlf.md")).unwrap(),
+            crlf
         );
         std::fs::write(
             change.worktree_path.join("agent.md"),
@@ -6655,5 +6874,160 @@ mod tests {
         assert!(stats.knowledge_units >= 3);
         assert!(stats.cached_embeddings >= 3);
         assert!(stats.page_links >= 2);
+    }
+
+    fn agent_change_blob(repo: &Repository, refname: &str, path: &str) -> (git2::Oid, Vec<u8>) {
+        let commit = repo
+            .find_reference(refname)
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        let tree = commit.tree().unwrap();
+        let entry = tree.get_path(Path::new(path)).unwrap();
+        let blob = repo.find_blob(entry.id()).unwrap();
+        (entry.id(), blob.content().to_vec())
+    }
+
+    #[test]
+    fn agent_change_refresh_preserves_raw_crlf_bytes_even_when_head_is_normalized() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let repo = Repository::open(&folder).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        let crlf = "---\r\ntype: Note\r\n---\r\n\r\nKeep CRLF.\r\n";
+        std::fs::write(folder.join("crlf.md"), crlf).unwrap();
+        engine
+            .submit(&space.slug, &["crlf.md".to_string()])
+            .unwrap();
+        // Simulate a HEAD blob normalized to LF while the worktree keeps CRLF:
+        // Git reports that file clean under core.autocrlf, so the snapshot must
+        // still keep the filesystem bytes. Reusing the HEAD blob would lose them.
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let head_tree = head.tree().unwrap();
+        let normalized = repo.blob(b"---\ntype: Note\n---\n\nKeep CRLF.\n").unwrap();
+        let mut builder = repo.treebuilder(Some(&head_tree)).unwrap();
+        builder.insert("crlf.md", normalized, 0o100644).unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "normalize",
+            &tree,
+            &[&head],
+        )
+        .unwrap();
+
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        let base = format!("refs/cowiki/agent-bases/{}", change.id);
+        let branch = format!("refs/heads/agent/{}", change.id);
+        let (base_id, base_bytes) = agent_change_blob(&repo, &base, "crlf.md");
+        assert_eq!(base_bytes, crlf.as_bytes());
+        for _ in 0..3 {
+            engine.list_agent_changes(&space.slug).unwrap();
+        }
+        let (result_id, result_bytes) = agent_change_blob(&repo, &branch, "crlf.md");
+        assert_eq!(result_bytes, crlf.as_bytes());
+        assert_eq!(
+            result_id, base_id,
+            "an untouched page keeps its raw snapshot blob across refreshes"
+        );
+    }
+
+    #[test]
+    fn agent_change_refresh_updates_only_changed_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let untouched = "# Untouched\n\nStill here.\n";
+        let before = "# Page\n\nOriginal text.\n";
+        let after = "# Page\n\nModified text.\n";
+        std::fs::write(folder.join("untouched.md"), untouched).unwrap();
+        std::fs::write(folder.join("page.md"), before).unwrap();
+        engine
+            .submit(
+                &space.slug,
+                &["untouched.md".to_string(), "page.md".to_string()],
+            )
+            .unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        // The worktree keeps the exact raw bytes the snapshot captured; submit
+        // may have added generated frontmatter, so read the expected bytes here.
+        let untouched_raw = std::fs::read(change.worktree_path.join("untouched.md")).unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        let base = format!("refs/cowiki/agent-bases/{}", change.id);
+        let branch = format!("refs/heads/agent/{}", change.id);
+        let (untouched_id, base_untouched) =
+            agent_change_blob(&repo_for(&folder), &base, "untouched.md");
+        assert_eq!(base_untouched, untouched_raw);
+        let (old_page_id, _) = agent_change_blob(&repo_for(&folder), &branch, "page.md");
+
+        // Give the filesystem a different timestamp before the same-segment edit.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(change.worktree_path.join("page.md"), after).unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+
+        let repo = repo_for(&folder);
+        let (new_untouched_id, untouched_bytes) = agent_change_blob(&repo, &branch, "untouched.md");
+        let (new_page_id, page_bytes) = agent_change_blob(&repo, &branch, "page.md");
+        assert_eq!(new_untouched_id, untouched_id);
+        assert_eq!(untouched_bytes, untouched_raw);
+        assert_eq!(page_bytes, after.as_bytes());
+        assert_ne!(new_page_id, old_page_id);
+    }
+
+    fn repo_for(folder: &std::path::Path) -> Repository {
+        Repository::open(folder).unwrap()
+    }
+
+    #[test]
+    #[ignore = "manual performance check: 1,000-page Agent Change refresh"]
+    fn snapshot_refresh_reuses_unchanged_blobs_for_a_large_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..1000 {
+            let path = format!("page-{index:04}.md");
+            std::fs::write(
+                folder.join(&path),
+                format!("# Page {index}\n\nBody {index}.\n"),
+            )
+            .unwrap();
+            paths.push(path);
+        }
+        engine.submit(&space.slug, &paths).unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            change.worktree_path.join("page-0000.md"),
+            "# Page 0\n\nEdited.\n",
+        )
+        .unwrap();
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let start = std::time::Instant::now();
+            engine.list_agent_changes(&space.slug).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "snapshot refresh median: {:?} (min {:?}, max {:?})",
+            times[times.len() / 2],
+            times[0],
+            times[times.len() - 1]
+        );
     }
 }

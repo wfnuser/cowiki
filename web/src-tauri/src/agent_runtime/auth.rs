@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -184,13 +184,18 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 
 /// Runs a short CLI command (no shell, no input) and returns its stdout,
 /// or None when it could not start or did not finish within `timeout`.
+///
+/// A launcher the session would refuse (for example an unsupported `.cmd`
+/// wrapper) is an error here too, so readiness and session start agree.
 fn run_quiet(
     executable: &Path,
     args: &[&str],
     environment: &[(String, String)],
     timeout: Duration,
-) -> Option<String> {
-    let mut child = Command::new(executable)
+) -> Result<Option<String>, String> {
+    let (program, shim_arguments) = crate::terminal::resolve_native_launch(executable)?;
+    let mut child = match crate::quiet_command::quiet(&program)
+        .args(shim_arguments)
         .args(args)
         .current_dir(probe_directory())
         .env_clear()
@@ -199,7 +204,10 @@ fn run_quiet(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(_) => return Ok(None),
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -208,35 +216,52 @@ fn run_quiet(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Ok(None);
             }
         }
     }
-    let output = child.wait_with_output().ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-fn cli_version(executable: &Path, environment: &[(String, String)]) -> Option<String> {
-    let text = run_quiet(
+fn cli_version(
+    executable: &Path,
+    environment: &[(String, String)],
+) -> Result<Option<String>, String> {
+    let Some(text) = run_quiet(
         executable,
         &["--version"],
         environment,
         Duration::from_secs(6),
-    )?;
-    first_nonempty_line(&crate::terminal::strip_terminal_control_sequences(&text))
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(first_nonempty_line(
+        &crate::terminal::strip_terminal_control_sequences(&text),
+    ))
 }
 
 /// `claude auth status --json` (Claude Code 2.1 and newer).
-pub fn claude_auth_status(executable: &Path, environment: &[(String, String)]) -> Option<Value> {
-    let text = run_quiet(
+pub fn claude_auth_status(
+    executable: &Path,
+    environment: &[(String, String)],
+) -> Result<Option<Value>, String> {
+    let Some(text) = run_quiet(
         executable,
         &["auth", "status", "--json"],
         environment,
         Duration::from_secs(10),
-    )?;
-    serde_json::from_str::<Value>(text.trim())
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<Value>(text.trim())
         .ok()
-        .filter(|status| status.get("loggedIn").is_some())
+        .filter(|status| status.get("loggedIn").is_some()))
 }
 
 pub fn claude_account_label(status: &Value) -> Option<String> {
@@ -279,8 +304,8 @@ pub fn claude_account_label(status: &Value) -> Option<String> {
 }
 
 fn probe_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    // Windows has USERPROFILE, not HOME; platform::home_dir covers both.
+    crate::platform::home_dir()
         .filter(|home| home.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -412,9 +437,11 @@ fn spawn_listening(
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string())),
     );
+    let (program, mut resolved_arguments) = crate::terminal::resolve_native_launch(program)?;
+    resolved_arguments.extend(args.iter().map(|argument| argument.to_string()));
     let spec = LaunchSpec {
-        program: program.to_path_buf(),
-        args: args.iter().map(|arg| arg.to_string()).collect(),
+        program,
+        args: resolved_arguments,
         cwd: probe_directory(),
         env,
     };
@@ -493,7 +520,21 @@ pub fn probe(agent: AgentKind) -> NativeReadiness {
         };
     };
     let environment = agent_environment();
-    let version = cli_version(&executable, &environment);
+    if let Err(error) = crate::terminal::resolve_native_launch(&executable) {
+        return NativeReadiness {
+            message: Some(error),
+            ..readiness(agent, NativeStatus::Broken)
+        };
+    }
+    let version = match cli_version(&executable, &environment) {
+        Ok(version) => version,
+        Err(error) => {
+            return NativeReadiness {
+                message: Some(error),
+                ..readiness(agent, NativeStatus::Broken)
+            };
+        }
+    };
     let base = NativeReadiness {
         version: version.clone(),
         ..readiness(agent, NativeStatus::Available)
@@ -587,15 +628,25 @@ pub fn probe(agent: AgentKind) -> NativeReadiness {
             readiness
         }
         "claude-stream-json" => {
-            let Some(status) = claude_auth_status(&executable, &environment) else {
-                return NativeReadiness {
-                    status: NativeStatus::Incompatible,
-                    message: Some(
-                        "This Claude Code is too old for the sidebar. Update it with `claude update`, then check again."
-                            .into(),
-                    ),
-                    ..base
-                };
+            let status = match claude_auth_status(&executable, &environment) {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    return NativeReadiness {
+                        status: NativeStatus::Incompatible,
+                        message: Some(
+                            "This Claude Code is too old for the sidebar. Update it with `claude update`, then check again."
+                                .into(),
+                        ),
+                        ..base
+                    };
+                }
+                Err(error) => {
+                    return NativeReadiness {
+                        status: NativeStatus::Broken,
+                        message: Some(error),
+                        ..base
+                    };
+                }
             };
             let account = claude_account_label(&status);
             if status.get("loggedIn").and_then(Value::as_bool) != Some(true) {
@@ -924,6 +975,8 @@ impl AgentAuth {
                     let finished = rpc.wait_exit(LOGIN_TIMEOUT);
                     let signed_in = finished
                         && claude_auth_status(&executable, &agent_environment())
+                            .ok()
+                            .flatten()
                             .and_then(|status| status.get("loggedIn").and_then(Value::as_bool))
                             == Some(true);
                     let (status, message) = if signed_in {
@@ -1077,5 +1130,16 @@ mod tests {
         assert_eq!(parse_version("2.1.3 (Claude Code)"), Some((2, 1, 3)));
         assert!(parse_version("codex-cli 0.162.0").unwrap() < MIN_CODEX_VERSION);
         assert_eq!(parse_version("unknown"), None);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn readiness_and_sessions_agree_on_unsupported_shims() {
+        let temp = tempfile::tempdir().unwrap();
+        let shim = temp.path().join("wrapper.cmd");
+        std::fs::write(&shim, "@echo off\r\necho 1.2.3\r\n").unwrap();
+        let error = run_quiet(&shim, &["--version"], &[], Duration::from_secs(2))
+            .expect_err("an unsupported .cmd wrapper must not be executed");
+        assert!(error.contains("launcher"), "unexpected error: {error}");
+        assert!(cli_version(&shim, &[]).is_err());
     }
 }
