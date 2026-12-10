@@ -22,10 +22,12 @@ import {
 import { createCloudClient } from '../../cloud/client';
 import type { CloudSession } from '../../cloud/session';
 import { openExternalUrl } from '../../external-links';
+import { useI18n } from '../../lib/I18nContext';
 import {
   cloudDialogModel,
   cloudPullRequestUrl,
   cloudSpaceUrl,
+  cloudStatusMessage,
 } from './cloud-space-model';
 
 interface CloudSpaceDialogProps {
@@ -45,6 +47,7 @@ export function CloudSpaceDialog({
   hasLocalChanges,
   onChanged,
 }: CloudSpaceDialogProps) {
+  const { t } = useI18n();
   const [status, setStatus] = useState<CloudSyncResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -54,7 +57,7 @@ export function CloudSpaceDialog({
   const [pullRequestTitle, setPullRequestTitle] = useState('');
   const [pullRequestBody, setPullRequestBody] = useState('');
   const client = useMemo(() => createCloudClient(session), [session]);
-  const model = status ? cloudDialogModel(status, hasLocalChanges) : null;
+  const model = status ? cloudDialogModel(status, hasLocalChanges, t) : null;
 
   const enrichWithOpenPullRequest = useCallback(async (next: CloudSyncResult) => {
     if (!next.cloudSpaceId || !next.cloudBaseUrl || next.pullRequest) return next;
@@ -88,11 +91,11 @@ export function CloudSpaceDialog({
     try {
       setStatus(await enrichWithOpenPullRequest(await getCloudStatus(space.slug)));
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(errorMessage(cause, t('Cloud operation failed.')));
     } finally {
       setLoading(false);
     }
-  }, [enrichWithOpenPullRequest, space]);
+  }, [enrichWithOpenPullRequest, space, t]);
 
   useEffect(() => {
     if (!open || !space) return;
@@ -112,7 +115,7 @@ export function CloudSpaceDialog({
       setStatus(next);
       onChanged?.();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(errorMessage(cause, t('Cloud operation failed.')));
     } finally {
       setLoading(false);
     }
@@ -155,7 +158,7 @@ export function CloudSpaceDialog({
     try {
       await openExternalUrl(openUrl);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(errorMessage(cause, t('Cloud operation failed.')));
     }
   };
 
@@ -170,32 +173,32 @@ export function CloudSpaceDialog({
       <DialogContent className="sm:max-w-[540px]">
         <DialogHeader>
           <div className="mb-1 grid size-10 place-items-center rounded-xl bg-accent-soft text-accent"><Cloud size={20} /></div>
-          <DialogTitle>{model?.title || 'Cloud Space'}</DialogTitle>
+          <DialogTitle>{model?.title || t('Cloud Space')}</DialogTitle>
           <DialogDescription>
-            Publish is explicit. Your local main remains editable; Cloud main changes only when a maintainer merges a pull request.
+            {t('Publish is explicit. Your local main remains editable; Cloud main changes only when a maintainer merges a pull request.')}
           </DialogDescription>
         </DialogHeader>
 
-        {loading && !status ? <div className="flex items-center gap-2 py-8 text-sm text-text-tertiary"><Loader2 className="animate-spin" /> Checking this Space…</div> : null}
-        {error && <InlineFeedback title="Cloud action failed" description={error} />}
+        {loading && !status ? <div className="flex items-center gap-2 py-8 text-sm text-text-tertiary"><Loader2 className="animate-spin" /> {t('Checking this Space…')}</div> : null}
+        {error && <InlineFeedback title={t('Cloud action failed')} description={error} />}
 
         {model?.kind === 'publish' && (
           <div className="space-y-4">
-            <Field label="Cloud Space name"><Input value={cloudName} onChange={(event) => setCloudName(event.target.value)} /></Field>
-            <Field label="Cloud slug" hint="Lowercase letters, numbers, and interior hyphens."><Input value={cloudSlug} onChange={(event) => setCloudSlug(slugify(event.target.value))} /></Field>
+            <Field label={t('Cloud Space name')}><Input value={cloudName} onChange={(event) => setCloudName(event.target.value)} /></Field>
+            <Field label={t('Cloud slug')} hint={t('Lowercase letters, numbers, and interior hyphens.')}><Input value={cloudSlug} onChange={(event) => setCloudSlug(slugify(event.target.value))} /></Field>
           </div>
         )}
 
         {(model?.kind === 'submit' || model?.kind === 'sync-submit' || model?.kind === 'submitted' || model?.kind === 'publish') && model.commitMessageRequired && (
-          <Field label="Commit message" hint="CoWiki will commit the current local files before publishing.">
-            <Input value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)} placeholder="Describe this knowledge update" />
+          <Field label={t('Commit message')} hint={t('CoWiki will commit the current local files before publishing.')}>
+            <Input value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)} placeholder={t('Describe this knowledge update')} />
           </Field>
         )}
 
         {(model?.kind === 'submit' || model?.kind === 'sync-submit' || model?.kind === 'submitted') && (
           <div className="space-y-4">
-            <Field label="Pull request title" hint="Optional — the latest commit title is used when left blank."><Input value={pullRequestTitle} onChange={(event) => setPullRequestTitle(event.target.value)} placeholder="Share this update" /></Field>
-            <Field label="Description"><Textarea value={pullRequestBody} onChange={(event) => setPullRequestBody(event.target.value)} placeholder="What should reviewers know?" /></Field>
+            <Field label={t('Pull request title')} hint={t('Optional — the latest commit title is used when left blank.')}><Input value={pullRequestTitle} onChange={(event) => setPullRequestTitle(event.target.value)} placeholder={t('Share this update')} /></Field>
+            <Field label={t('Description')}><Textarea value={pullRequestBody} onChange={(event) => setPullRequestBody(event.target.value)} placeholder={t('What should reviewers know?')} /></Field>
           </div>
         )}
 
@@ -208,26 +211,26 @@ export function CloudSpaceDialog({
 
         {model?.kind === 'attention' && (
           <div className="rounded-xl border border-amber/20 bg-amber-soft p-4 text-sm text-text-secondary">
-            <div className="flex items-center gap-2 font-semibold text-amber"><AlertTriangle size={17} />Cloud sync paused without changing your draft</div>
+            <div className="flex items-center gap-2 font-semibold text-amber"><AlertTriangle size={17} />{t('Cloud sync paused without changing your draft')}</div>
             {status?.state === 'conflicted' ? (
               <>
-                <p className="mt-2 leading-6">Resolve the marked files in your local Space, then retry after the working tree is clean.</p>
+                <p className="mt-2 leading-6">{t('Resolve the marked files in your local Space, then retry after the working tree is clean.')}</p>
                 {status.conflicts.length > 0 && <ul className="mt-2 list-disc pl-5 font-mono text-xs">{status.conflicts.map((path) => <li key={path}>{path}</li>)}</ul>}
               </>
             ) : (
-              <p className="mt-2 leading-6">Your Cloud user branch changed on another device. Review that copy before trying to submit again.</p>
+              <p className="mt-2 leading-6">{t('Your Cloud user branch changed on another device. Review that copy before trying to submit again.')}</p>
             )}
           </div>
         )}
 
         {status && !error && !model?.safeStop && model?.kind !== 'submitted' && model?.kind !== 'publish' && (
-          <div className="flex items-center gap-2 rounded-lg bg-green-soft px-3 py-2 text-xs text-green"><CheckCircle2 size={14} />{status.message}</div>
+          <div className="flex items-center gap-2 rounded-lg bg-green-soft px-3 py-2 text-xs text-green"><CheckCircle2 size={14} />{cloudStatusMessage(status.message, t)}</div>
         )}
 
         <DialogFooter className="items-center sm:justify-between">
           <div className="flex gap-2">
-            {openUrl && <Button variant="ghost" onClick={() => void openInBrowser()}><ExternalLink /> Open in browser</Button>}
-            {status && status.state !== 'unlinked' && !model?.safeStop && <Button variant="outline" disabled={loading || status.state === 'dirty'} onClick={sync}><RefreshCw /> Sync</Button>}
+            {openUrl && <Button variant="ghost" onClick={() => void openInBrowser()}><ExternalLink /> {t('Open in browser')}</Button>}
+            {status && status.state !== 'unlinked' && !model?.safeStop && <Button variant="outline" disabled={loading || status.state === 'dirty'} onClick={sync}><RefreshCw /> {t('Sync')}</Button>}
           </div>
           {model?.primaryLabel && (
             <Button disabled={primaryDisabled} onClick={model.kind === 'publish' ? publish : submit}>
@@ -248,6 +251,6 @@ function slugify(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-/, '');
 }
 
-function errorMessage(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause || 'Cloud operation failed.');
+function errorMessage(cause: unknown, fallback: string): string {
+  return cause instanceof Error ? cause.message : String(cause || fallback);
 }

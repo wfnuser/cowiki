@@ -26,6 +26,8 @@ import {
 import { InlineFeedback } from '@/components/ui/inline-feedback';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { agentDefinition, SUPPORTED_AGENTS, type AgentKind } from '@/lib/agents';
+import type { TranslationKey } from '@/lib/i18n';
+import { useI18n } from '@/lib/I18nContext';
 import {
   canResume,
   canSend,
@@ -65,6 +67,8 @@ export type AgentPanelOpenRequest =
 
 type Feedback = { title: string; description?: string; details?: string; tone?: 'error' | 'warning' | 'neutral' };
 
+type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
 // Requests are handled once per app run, whichever Space panel sees them.
 const handledRequests = new Set<string>();
 
@@ -74,30 +78,30 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-function titleFor(text: string): string {
+function titleFor(text: string, fallback: string): string {
   const line = text.trim().split('\n')[0] ?? '';
-  return line.length > 60 ? `${line.slice(0, 57)}…` : line || 'New session';
+  return line.length > 60 ? `${line.slice(0, 57)}…` : line || fallback;
 }
 
-export function readinessFeedback(agent: AgentKind, readiness: NativeReadiness): Feedback | null {
+export function readinessFeedback(agent: AgentKind, readiness: NativeReadiness, t: Translate): Feedback | null {
   const name = agentName(agent);
   switch (readiness.status) {
     case 'available':
       return null;
     case 'signedOut':
-      return { title: `${name} is not signed in`, description: readiness.canSignIn ? 'Sign in, then send your message.' : readiness.message ?? undefined, tone: 'warning' };
+      return { title: t('{name} is not signed in', { name }), description: readiness.canSignIn ? t('Sign in, then send your message.') : readiness.message ?? undefined, tone: 'warning' };
     case 'notInstalled':
-      return { title: `${name} isn’t available`, description: readiness.message ?? undefined };
+      return { title: t('{name} isn’t available', { name }), description: readiness.message ?? undefined };
     case 'incompatible':
-      return { title: `${name} can’t run in the sidebar`, description: readiness.message ?? undefined, details: readiness.detail ?? undefined };
+      return { title: t('{name} can’t run in the sidebar', { name }), description: readiness.message ?? undefined, details: readiness.detail ?? undefined };
     case 'unsupported':
-      return { title: `${name} isn’t supported in the sidebar yet`, description: 'Choose another Agent.', tone: 'neutral' };
+      return { title: t('{name} isn’t supported in the sidebar yet', { name }), description: t('Choose another Agent.'), tone: 'neutral' };
     case 'broken':
-      return { title: `${name} needs attention`, description: readiness.message ?? undefined, details: readiness.detail ?? undefined };
+      return { title: t('{name} needs attention', { name }), description: readiness.message ?? undefined, details: readiness.detail ?? undefined };
   }
 }
 
-function StatusPill({ snapshot }: { snapshot: AgentSnapshot }) {
+function StatusPill({ snapshot, t }: { snapshot: AgentSnapshot; t: Translate }) {
   const busy = isBusy(snapshot.status);
   // A ready session needs no label; only states worth noticing show.
   if (snapshot.status === 'idle' && !snapshot.closed) return null;
@@ -115,34 +119,35 @@ function StatusPill({ snapshot }: { snapshot: AgentSnapshot }) {
       {busy
         ? <LoaderCircle className="size-3 animate-spin" aria-hidden />
         : <span className="size-1.5 rounded-full bg-current" aria-hidden />}
-      {statusLabel(snapshot)}
+      {statusLabel(snapshot, t)}
     </span>
   );
 }
 
-function ReadinessLine({ agent, state, onCheck, onSignIn, onCancelSignIn }: {
+function ReadinessLine({ agent, state, onCheck, onSignIn, onCancelSignIn, t }: {
   agent: AgentKind;
   state: ProbeState;
   onCheck: () => void;
   onSignIn: () => void;
   onCancelSignIn: () => void;
+  t: Translate;
 }) {
   if (state.phase !== 'settled' || !state.readiness) {
     return (
       <p className="flex items-center gap-1.5 text-meta text-text-tertiary">
-        <LoaderCircle className="size-3 animate-spin" aria-hidden /> Checking {agentName(agent)}…
+        <LoaderCircle className="size-3 animate-spin" aria-hidden /> {t('Checking {name}…', { name: agentName(agent) })}
       </p>
     );
   }
   const readiness = state.readiness;
-  const feedback = readinessFeedback(agent, readiness);
+  const feedback = readinessFeedback(agent, readiness, t);
   if (!feedback) {
     const version = shortVersion(readiness.version);
     return (
       <p className="flex min-w-0 items-center gap-1.5 text-meta text-text-tertiary" title={readiness.version ?? undefined}>
         <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden />
         <span className="truncate">
-          {[`${agentName(agent)}${version ? ` ${version}` : ''} is ready`, readiness.account].filter(Boolean).join(' · ')}
+          {[t('{name} is ready', { name: `${agentName(agent)}${version ? ` ${version}` : ''}` }), readiness.account].filter(Boolean).join(' · ')}
         </span>
       </p>
     );
@@ -158,12 +163,12 @@ function ReadinessLine({ agent, state, onCheck, onSignIn, onCancelSignIn }: {
         <div className="flex gap-1">
           {readiness.status === 'signedOut' && readiness.canSignIn && (
             state.signingIn ? (
-              <Button size="xs" variant="outline" onClick={onCancelSignIn}>Cancel sign-in</Button>
+              <Button size="xs" variant="outline" onClick={onCancelSignIn}>{t('Cancel sign-in')}</Button>
             ) : (
-              <Button size="xs" variant="outline" onClick={onSignIn}><LogIn /> Sign in</Button>
+              <Button size="xs" variant="outline" onClick={onSignIn}><LogIn /> {t('Sign in')}</Button>
             )
           )}
-          <Button size="xs" variant="outline" onClick={onCheck}>Check again</Button>
+          <Button size="xs" variant="outline" onClick={onCheck}>{t('Check again')}</Button>
         </div>
       )}
     />
@@ -201,6 +206,7 @@ export function AgentPanel({
   onOpenChanges?: (changeId: string) => void;
   className?: string;
 }) {
+  const { t } = useI18n();
   const { sessions, ordered, ready, error: listError, forget } = useAgentSessions(spaceSlug);
   const readiness = useNativeReadiness();
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -249,13 +255,13 @@ export function AgentPanel({
     try {
       return await work();
     } catch (cause) {
-      setFeedback({ title: 'The Agent could not continue', description: errorText(cause) });
+      setFeedback({ title: t('The Agent could not continue'), description: errorText(cause) });
       return undefined;
     } finally {
       busyRef.current = false;
       setBusyAction(false);
     }
-  }, []);
+  }, [t]);
 
   /** Creates a session (and its Agent Change for background work). */
   const createSession = useCallback(async (
@@ -266,7 +272,7 @@ export function AgentPanel({
     pick?: string | null,
   ): Promise<AgentSnapshot | null> => {
     const state = await readiness.check(agent);
-    const problem = readinessFeedback(agent, state);
+    const problem = readinessFeedback(agent, state, t);
     if (problem) {
       setFeedback(problem);
       return null;
@@ -282,18 +288,18 @@ export function AgentPanel({
     setComposingNew(false);
     setShowHistory(false);
     return snapshot;
-  }, [agentModels, readiness, spaceSlug]);
+  }, [agentModels, readiness, spaceSlug, t]);
 
   const startTask = useCallback(async (text: string) => {
     const done = await guard(async () => {
-      const snapshot = await createSession(draftAgent, draftMode, titleFor(text), undefined, chosenDraftModel);
+      const snapshot = await createSession(draftAgent, draftMode, titleFor(text, t('New session')), undefined, chosenDraftModel);
       if (!snapshot) return false;
       onAgentUsed?.(draftAgent, chosenDraftModel);
       await agentApi.send(snapshot.sessionId, text);
       return true;
     });
     return done === true;
-  }, [chosenDraftModel, createSession, draftAgent, draftMode, guard, onAgentUsed]);
+  }, [chosenDraftModel, createSession, draftAgent, draftMode, guard, onAgentUsed, t]);
 
   const sendToActive = useCallback(async (text: string) => {
     if (!active) return false;
@@ -327,7 +333,7 @@ export function AgentPanel({
               return;
             }
             await guard(async () => {
-              await createSession(request.agent, 'background', 'Continue Agent Change', request.changeId);
+              await createSession(request.agent, 'background', t('Continue Agent Change'), request.changeId);
             });
             return;
           }
@@ -341,20 +347,20 @@ export function AgentPanel({
       })();
     }, 0);
     return () => window.clearTimeout(task);
-  }, [createSession, guard, onOpenRequestHandled, openRequest, ordered, ready]);
+  }, [createSession, guard, onOpenRequestHandled, openRequest, ordered, ready, t]);
 
   const answer = async (approvalId: string, decision: 'allow' | 'deny') => {
     if (!active) return;
     try {
       await agentApi.answer(active.sessionId, approvalId, decision);
     } catch (cause) {
-      setFeedback({ title: 'The approval was not applied', description: errorText(cause) });
+      setFeedback({ title: t('The approval was not applied'), description: errorText(cause) });
     }
   };
 
   const stop = () => {
     if (!active) return;
-    void agentApi.stop(active.sessionId).catch((cause) => setFeedback({ title: 'Stop failed', description: errorText(cause) }));
+    void agentApi.stop(active.sessionId).catch((cause) => setFeedback({ title: t('Stop failed'), description: errorText(cause) }));
   };
 
   const changeModel = (model: string) => {
@@ -362,7 +368,7 @@ export function AgentPanel({
     const { sessionId, provider } = active;
     void agentApi.setModel(sessionId, model)
       .then(() => onAgentUsed?.(provider, model))
-      .catch((cause) => setFeedback({ title: 'The model was not changed', description: errorText(cause) }));
+      .catch((cause) => setFeedback({ title: t('The model was not changed'), description: errorText(cause) }));
   };
 
   const openSession = (sessionId: string) => {
@@ -374,7 +380,7 @@ export function AgentPanel({
 
   const resume = () => {
     if (!active) return;
-    void agentApi.resume(active.sessionId).catch((cause) => setFeedback({ title: 'Could not continue', description: errorText(cause) }));
+    void agentApi.resume(active.sessionId).catch((cause) => setFeedback({ title: t('Could not continue'), description: errorText(cause) }));
   };
 
   const removeActive = () => {
@@ -385,7 +391,7 @@ export function AgentPanel({
         forget(sessionId);
         setSelectedId(null);
       })
-      .catch((cause) => setFeedback({ title: 'Could not remove the session', description: errorText(cause) }));
+      .catch((cause) => setFeedback({ title: t('Could not remove the session'), description: errorText(cause) }));
   };
 
   const newSession = (mode: AgentMode) => {
@@ -400,60 +406,60 @@ export function AgentPanel({
   const recent = ordered.slice(0, RECENT_ON_NEW);
 
   return (
-    <aside className={cn('flex h-full min-w-0 flex-col border-l border-border bg-bg', className)} aria-label="Agent">
+    <aside className={cn('flex h-full min-w-0 flex-col border-l border-border bg-bg', className)} aria-label={t('Agent')}>
       <header
         className="flex shrink-0 items-center gap-1 border-b border-border bg-bg-secondary pl-2 pr-1"
         style={{ height: APP_HEADER_HEIGHT, minHeight: APP_HEADER_HEIGHT }}
       >
         <h2 className="min-w-0 flex-1 truncate px-1.5 text-small font-semibold text-text" title={showHistory ? undefined : active?.title}>
-          {showHistory ? 'Sessions' : active ? active.title : 'New session'}
+          {showHistory ? t('Sessions') : active ? active.title : t('New session')}
         </h2>
-        {active && !showHistory && <StatusPill snapshot={active} />}
+        {active && !showHistory && <StatusPill snapshot={active} t={t} />}
         <Button
           type="button"
           variant="ghost"
           size="icon-xs"
           className={cn('text-text-tertiary', showHistory && 'bg-bg-hover text-text')}
-          aria-label="Session history"
+          aria-label={t('Session history')}
           aria-pressed={showHistory}
-          title="Session history"
+          title={t('Session history')}
           onClick={() => setShowHistory((open) => !open)}
         >
           <History />
         </Button>
-        <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label="New session" title="New session" onClick={() => newSession('live')}>
+        <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label={t('New session')} title={t('New session')} onClick={() => newSession('live')}>
           <Plus />
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label="Agent options">
+            <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label={t('Agent options')}>
               <MoreHorizontal />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-60">
-            <DropdownMenuItem onSelect={() => newSession('live')}><Bot /> New session in Current Draft</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => newSession('background')}><GitBranch /> New Agent Change</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => newSession('live')}><Bot /> {t('New session in Current Draft')}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => newSession('background')}><GitBranch /> {t('New Agent Change')}</DropdownMenuItem>
             {active?.changeId && onOpenChanges && (
-              <DropdownMenuItem onSelect={() => onOpenChanges(active.changeId!)}><GitCompare /> View changes</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onOpenChanges(active.changeId!)}><GitCompare /> {t('View changes')}</DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => void readiness.check(active?.provider ?? draftAgent, true)}>
-              <RefreshCw /> Check {agentName(active?.provider ?? draftAgent)} again
+              <RefreshCw /> {t('Check {name} again', { name: agentName(active?.provider ?? draftAgent) })}
             </DropdownMenuItem>
             {active && (
-              <DropdownMenuItem disabled={activeBusy} onSelect={removeActive}><Trash2 /> Remove from history</DropdownMenuItem>
+              <DropdownMenuItem disabled={activeBusy} onSelect={removeActive}><Trash2 /> {t('Remove from history')}</DropdownMenuItem>
             )}
           </DropdownMenuContent>
         </DropdownMenu>
         {onClose && (
-          <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label="Close agent panel" title="Close the Agent sidebar" onClick={onClose}>
+          <Button type="button" variant="ghost" size="icon-xs" className="text-text-tertiary" aria-label={t('Close agent panel')} title={t('Close the Agent sidebar')} onClick={onClose}>
             <PanelRight />
           </Button>
         )}
       </header>
 
       {listError && (
-        <InlineFeedback compact className="m-2" title="Agent sessions could not be loaded" description={listError} />
+        <InlineFeedback compact className="m-2" title={t('Agent sessions could not be loaded')} description={listError} />
       )}
 
       {showHistory ? (
@@ -465,7 +471,7 @@ export function AgentPanel({
           <AgentTranscript snapshot={active} />
           <div className="shrink-0 space-y-2 px-3 empty:hidden">
             {active.error && (
-              <InlineFeedback compact title="The Agent stopped with an error" details={active.error} className="mt-2" />
+              <InlineFeedback compact title={t('The Agent stopped with an error')} details={active.error} className="mt-2" />
             )}
             {active.notice && !active.error && (
               <InlineFeedback compact tone="neutral" title={active.notice} className="mt-2" />
@@ -479,8 +485,8 @@ export function AgentPanel({
           </div>
           <AgentComposer
             key={active.sessionId}
-            placeholder={`Ask ${agentName(active.provider)}…`}
-            disabledReason={active.closed ? 'This Agent Change is closed. Start a new session to keep working.' : null}
+            placeholder={t('Ask {agent}…', { agent: agentName(active.provider) })}
+            disabledReason={active.closed ? t('This Agent Change is closed. Start a new session to keep working.') : null}
             busy={activeBusy || busyAction}
             stopping={active.status === 'stopping'}
             resumable={canResume(active)}
@@ -493,10 +499,10 @@ export function AgentPanel({
                   <ModelPicker models={activeModels} value={active.requestedModel ?? null} reported={active.model} onChange={changeModel} />
                 )}
                 <span aria-hidden>·</span>
-                <span className="shrink-0">{active.mode === 'background' ? 'Agent Change' : 'Current Draft'}</span>
+                <span className="shrink-0">{active.mode === 'background' ? t('Agent Change') : t('Current Draft')}</span>
                 {active.changeId && onOpenChanges && (
                   <button type="button" className="shrink-0 text-accent hover:underline" onClick={() => onOpenChanges(active.changeId!)}>
-                    View changes
+                    {t('View changes')}
                   </button>
                 )}
               </span>
@@ -511,7 +517,7 @@ export function AgentPanel({
           <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-5">
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
-                <span className="text-meta font-medium text-text-secondary" id="agent-for-new-sessions">Agent</span>
+                <span className="text-meta font-medium text-text-secondary" id="agent-for-new-sessions">{t('Agent')}</span>
                 <Select
                   value={draftAgent}
                   onValueChange={(value) => {
@@ -520,7 +526,7 @@ export function AgentPanel({
                     setFeedback(null);
                   }}
                 >
-                  <SelectTrigger className="w-full" aria-label="Agent for new sessions">
+                  <SelectTrigger className="w-full" aria-label={t('Agent for new sessions')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -529,8 +535,8 @@ export function AgentPanel({
                 </Select>
               </div>
               <fieldset className="flex flex-col gap-1.5">
-                <legend className="mb-1.5 text-meta font-medium text-text-secondary">Where it works</legend>
-                <div className="grid grid-cols-2 gap-0.5 rounded-lg bg-bg-secondary p-0.5 ring-1 ring-inset ring-border-soft" role="radiogroup" aria-label="Where it works">
+                <legend className="mb-1.5 text-meta font-medium text-text-secondary">{t('Where it works')}</legend>
+                <div className="grid grid-cols-2 gap-0.5 rounded-lg bg-bg-secondary p-0.5 ring-1 ring-inset ring-border-soft" role="radiogroup" aria-label={t('Where it works')}>
                   {(['live', 'background'] as const).map((mode) => (
                     <button
                       key={mode}
@@ -545,14 +551,14 @@ export function AgentPanel({
                       )}
                       onClick={() => setDraftMode(mode)}
                     >
-                      {mode === 'live' ? 'Current Draft' : 'New Agent Change'}
+                      {mode === 'live' ? t('Current Draft') : t('New Agent Change')}
                     </button>
                   ))}
                 </div>
                 <p className="text-meta leading-[1.5] text-text-tertiary">
                   {draftMode === 'live'
-                    ? 'Edits your Draft directly.'
-                    : 'Works on a separate copy. You review the result before it reaches your Draft.'}
+                    ? t('Edits your Draft directly.')
+                    : t('Works on a separate copy. You review the result before it reaches your Draft.')}
                 </p>
               </fieldset>
               <div className="border-t border-border-soft pt-3">
@@ -562,18 +568,19 @@ export function AgentPanel({
                   onCheck={() => void readiness.check(draftAgent, true)}
                   onSignIn={() => void readiness.signIn(draftAgent)}
                   onCancelSignIn={() => void readiness.cancelSignIn(draftAgent)}
+                  t={t}
                 />
               </div>
               {feedback && (
                 <InlineFeedback compact tone={feedback.tone ?? 'error'} title={feedback.title} description={feedback.description} details={feedback.details} />
               )}
               {recent.length > 0 && (
-                <section aria-label="Recent sessions" className="-mx-2 mt-2">
+                <section aria-label={t('Recent sessions')} className="-mx-2 mt-2">
                   <div className="mb-0.5 flex items-baseline justify-between px-2">
-                    <h3 className="text-meta font-medium text-text-tertiary">Recent</h3>
+                    <h3 className="text-meta font-medium text-text-tertiary">{t('Recent')}</h3>
                     {ordered.length > recent.length && (
                       <button type="button" className="text-meta text-text-tertiary hover:text-text" onClick={() => setShowHistory(true)}>
-                        All {ordered.length}
+                        {t('All {count}', { count: ordered.length })}
                       </button>
                     )}
                   </div>
@@ -586,9 +593,9 @@ export function AgentPanel({
           </div>
           <AgentComposer
             key="new"
-            placeholder={`Ask ${agentName(draftAgent)} to work in this Space…`}
+            placeholder={t('Ask {agent} to work in this Space…', { agent: agentName(draftAgent) })}
             disabledReason={draftState.readiness && draftState.readiness.status !== 'available'
-              ? `${agentName(draftAgent)} is not ready`
+              ? t('{name} is not ready', { name: agentName(draftAgent) })
               : null}
             busy={busyAction}
             stopping={false}
@@ -597,7 +604,7 @@ export function AgentPanel({
                 <span className="shrink-0 text-text-secondary">{agentName(draftAgent)}</span>
                 <ModelPicker models={draftModels} value={chosenDraftModel} onChange={setDraftModel} />
                 <span aria-hidden>·</span>
-                <span className="shrink-0">{draftMode === 'background' ? 'New Agent Change' : 'Current Draft'}</span>
+                <span className="shrink-0">{draftMode === 'background' ? t('New Agent Change') : t('Current Draft')}</span>
               </span>
             )}
             onSend={startTask}

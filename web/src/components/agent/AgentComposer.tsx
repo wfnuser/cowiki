@@ -3,6 +3,7 @@ import { isSubmitEnter } from '@/lib/ime';
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/lib/I18nContext';
 import { cn } from '@/lib/utils';
 
 const MAX_HEIGHT = 192;
@@ -30,6 +31,7 @@ export function AgentComposer({
   onStop?: () => void;
   onResume?: () => void;
 }) {
+  const { t } = useI18n();
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -66,7 +68,7 @@ export function AgentComposer({
     <div className="shrink-0 px-3 pb-3 pt-1">
       {resumable && !busy && (
         <Button size="xs" variant="outline" className="mb-2 w-full" onClick={onResume}>
-          <Play /> Continue this conversation
+          <Play /> {t('Continue this conversation')}
         </Button>
       )}
       <div
@@ -79,7 +81,7 @@ export function AgentComposer({
       >
         <textarea
           ref={textareaRef}
-          aria-label="Message agent"
+          aria-label={t('Message agent')}
           className="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-small leading-[1.55] text-text outline-none placeholder:text-text-faint disabled:cursor-not-allowed"
           style={{ maxHeight: MAX_HEIGHT, minHeight: 44 }}
           placeholder={disabledReason ?? placeholder}
@@ -95,8 +97,8 @@ export function AgentComposer({
             <button
               type="button"
               className="flex size-7 shrink-0 items-center justify-center rounded-full bg-text text-bg transition-opacity hover:opacity-85 disabled:opacity-50"
-              aria-label="Stop the Agent"
-              title={stopping ? 'Stopping…' : 'Stop'}
+              aria-label={t('Stop the Agent')}
+              title={stopping ? t('Stopping…') : t('Stop')}
               disabled={stopping || !onStop}
               onClick={onStop}
             >
@@ -106,8 +108,8 @@ export function AgentComposer({
             <button
               type="button"
               className="flex size-7 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-hover disabled:bg-bg-active disabled:text-text-faint"
-              aria-label="Send message"
-              title="Send (Enter)"
+              aria-label={t('Send message')}
+              title={t('Send (Enter)')}
               disabled={!canSubmit}
               onClick={() => void submit()}
             >

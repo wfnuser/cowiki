@@ -15,6 +15,7 @@ import {
 } from '@/lib/obsidian-import';
 import { importObsidianVault, scanObsidianVault, type ObsidianVaultReport } from '@/local-api';
 import { chooseLocalSpaceDirectory, localSpaceIdentityFromPath } from '@/local-space';
+import { useI18n } from '@/lib/I18nContext';
 import type { Workspace } from '@/api';
 
 interface ObsidianImportDialogProps {
@@ -37,6 +38,7 @@ function uniqueSlug(base: string, taken: string[]): string {
 }
 
 export function ObsidianImportDialog({ open, existingSlugs, onClose, onImported }: ObsidianImportDialogProps) {
+  const { t } = useI18n();
   const [report, setReport] = useState<ObsidianVaultReport | null>(null);
   const [scanning, setScanning] = useState(false);
   const [parent, setParent] = useState('');
@@ -105,38 +107,38 @@ export function ObsidianImportDialog({ open, existingSlugs, onClose, onImported 
     <Dialog open={open} onOpenChange={(next) => { if (!next && !importing) { reset(); onClose(); } }}>
       <DialogContent style={{ maxWidth: 600 }}>
         <DialogHeader>
-          <DialogTitle>Import an Obsidian vault</DialogTitle>
+          <DialogTitle>{t('Import Obsidian vault')}</DialogTitle>
         </DialogHeader>
         <p style={{ margin: '-4px 0 4px', color: C.muted, fontSize: 13 }}>
-          CoWiki reads the vault and works on a copy. Your vault and its Obsidian settings are not changed, so you can keep using both.
+          {t('CoWiki reads the vault and works on a copy. Your vault and its Obsidian settings are not changed, so you can keep using both.')}
         </p>
 
         {!report ? (
           <Button onClick={() => { void chooseVault(); }} disabled={scanning} style={{ alignSelf: 'flex-start' }}>
             {scanning ? <LoaderCircle className="size-4 animate-spin" /> : <FolderOpen className="size-4" />}
-            {scanning ? 'Checking the vault…' : 'Choose vault folder'}
+            {scanning ? t('Checking the vault…') : t('Choose vault folder')}
           </Button>
         ) : (
           <>
             <section style={panel}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'baseline' }}>
                 <strong style={{ fontSize: 14, color: C.ink }}>{report.vaultName}</strong>
-                <button type="button" onClick={() => { void chooseVault(); }} style={linkButton}>Choose another</button>
+                <button type="button" onClick={() => { void chooseVault(); }} style={linkButton}>{t('Choose another')}</button>
               </div>
               <div style={statsGrid}>
-                <Stat label="Notes" value={report.markdownFiles} />
-                <Stat label="Attachments" value={report.attachmentFiles} />
-                <Stat label="Folders" value={report.folders} />
-                <Stat label="Wikilinks" value={report.wikilinks} />
-                <Stat label="Tasks" value={report.taskLines} />
-                <Stat label="Size" value={formatBytes(report.totalBytes)} />
+                <Stat label={t('Notes')} value={report.markdownFiles} />
+                <Stat label={t('Attachments')} value={report.attachmentFiles} />
+                <Stat label={t('Folders')} value={report.folders} />
+                <Stat label={t('Wikilinks')} value={report.wikilinks} />
+                <Stat label={t('Tasks')} value={report.taskLines} />
+                <Stat label={t('Size')} value={formatBytes(report.totalBytes)} />
               </div>
               {plan && (
                 <p style={{ margin: '10px 0 0', fontSize: 13, color: C.ink2 }}>
-                  Journal: <code style={{ fontFamily: fonts.mono }}>{plan.journal.folder || '(root)'}/{plan.journal.format}</code>
-                  {' '}— {plan.journalEntries} entries
-                  {plan.journalSource === 'obsidian-settings' ? ' (from Daily Notes settings)' : plan.journalSource === 'detected' ? ' (detected)' : ''}
-                  {plan.journal.template ? `, template ${plan.journal.template}` : ''}.
+                  {t('Journal')}: <code style={{ fontFamily: fonts.mono }}>{plan.journal.folder || '(root)'}/{plan.journal.format}</code>
+                  {' '}— {t('{count} entries', { count: plan.journalEntries })}
+                  {plan.journalSource === 'obsidian-settings' ? t('(from Daily Notes settings)') : plan.journalSource === 'detected' ? t('(detected)') : ''}
+                  {plan.journal.template ? t(', template {path}', { path: plan.journal.template }) : ''}.
                 </p>
               )}
             </section>
@@ -155,28 +157,28 @@ export function ObsidianImportDialog({ open, existingSlugs, onClose, onImported 
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: '8px 12px', alignItems: 'center' }}>
-              <label htmlFor="import-name" style={{ fontSize: 13, color: C.ink2 }}>Space name</label>
+              <label htmlFor="import-name" style={{ fontSize: 13, color: C.ink2 }}>{t('Space name')}</label>
               <Input id="import-name" value={name} onChange={(event) => setName(event.target.value)} />
-              <span style={{ fontSize: 13, color: C.ink2 }}>Copy to</span>
+              <span style={{ fontSize: 13, color: C.ink2 }}>{t('Copy to')}</span>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', minWidth: 0 }}>
                 <code title={destination} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, color: C.muted }}>
-                  {destination || 'Choose a folder'}
+                  {destination || t('Choose a folder')}
                 </code>
-                <Button variant="outline" size="sm" onClick={() => { void chooseParent(); }}>Change…</Button>
+                <Button variant="outline" size="sm" onClick={() => { void chooseParent(); }}>{t('Change…')}</Button>
               </div>
             </div>
             <p style={{ margin: 0, fontSize: 12, color: C.muted }}>
-              A report with everything found is added to the new Space as “CoWiki Import Report”.
+              {t('A report with everything found is added to the new Space as “CoWiki Import Report”.')}
             </p>
           </>
         )}
 
         {error && <p role="alert" style={{ color: C.red, fontSize: 13, margin: 0 }}>{error}</p>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-          <Button variant="outline" disabled={importing} onClick={() => { reset(); onClose(); }}>Cancel</Button>
+          <Button variant="outline" disabled={importing} onClick={() => { reset(); onClose(); }}>{t('Cancel')}</Button>
           <Button onClick={() => { void runImport(); }} disabled={!report || !destination || !name.trim() || importing}>
             {importing && <LoaderCircle className="size-4 animate-spin" />}
-            {importing ? 'Importing…' : 'Import copy'}
+            {importing ? t('Importing…') : t('Import copy')}
           </Button>
         </div>
       </DialogContent>

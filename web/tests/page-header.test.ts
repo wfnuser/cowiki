@@ -99,5 +99,5 @@ test('the header has no Edit button and opens the Agent from the corner its side
   assert.doesNotMatch(headerActions, /Pencil/);
   assert.match(headerActions, /!agentPanelOpen && \(/);
   assert.match(headerActions, /<Bot size=\{16\} \/>/);
-  assert.match(agentPanel, /aria-label="Close agent panel"[^>]*>\s*<PanelRight \/>/);
+  assert.match(agentPanel, /aria-label=\{t\('Close agent panel'\)\}[^>]*>\s*<PanelRight \/>/);
 });
