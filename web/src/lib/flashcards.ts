@@ -495,7 +495,9 @@ export function deckTree(cards: Flashcard[]): DeckNode[] {
     }
   }
   const order = (list: DeckNode[]) => {
-    list.sort((left, right) => (left.path === UNSORTED_DECK ? 1 : right.path === UNSORTED_DECK ? -1 : left.name.localeCompare(right.name)));
+    // A fixed collation keeps deck order the same on every host locale; the
+    // Unsorted deck always stays last.
+    list.sort((left, right) => (left.path === UNSORTED_DECK ? 1 : right.path === UNSORTED_DECK ? -1 : left.name.localeCompare(right.name, 'en')));
     for (const item of list) {
       delete (item as Partial<DeckNode & { ids: Set<string> }>).ids;
       order(item.children);

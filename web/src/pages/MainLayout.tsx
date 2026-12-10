@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useEffectEvent, useCallback, useMemo, useRef } from 'react';
 import { isSubmitEnter } from '@/lib/ime';
+import { modifierKey } from '@/lib/platform';
 import { useNavigate, useLocation, useNavigationType } from 'react-router-dom';
 import {
   Bot,
@@ -2682,7 +2683,7 @@ function CreateSpaceDialog({
 }) {
   const choice = (
     <div className="grid gap-2 mt-2">
-      <SpaceChoice icon={<HardDrive size={19} />} title="Create local Space" description="Start a new OKF knowledge space on this Mac." onClick={() => onModeChange('local')} />
+      <SpaceChoice icon={<HardDrive size={19} />} title="Create local Space" description="Start a new OKF knowledge space on this computer." onClick={() => onModeChange('local')} />
       {onImportObsidian && (
         <SpaceChoice icon={<BookMarked size={19} />} title="Import Obsidian vault" description="Copy a vault into a new Space with a compatibility report. The vault is not changed." onClick={onImportObsidian} />
       )}
@@ -2813,7 +2814,7 @@ function LocalSpaceEmptyState({
               background: `color-mix(in srgb, ${C.onAccent} 20%, transparent)`,
               font: '600 13px var(--font-sans)',
             }}>
-              ⌘O
+              {modifierKey()}O
             </kbd>
           )}
         </button>

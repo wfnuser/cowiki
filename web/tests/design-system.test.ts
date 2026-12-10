@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -29,7 +29,9 @@ function sourceFiles(): Array<{ rel: string; source: string }> {
   for (const entry of readdirSync(srcDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) continue;
     const path = join(entry.parentPath, entry.name);
-    files.push({ rel: relative(srcDir, path), source: readFileSync(path, 'utf8') });
+    // Allowlists are written with forward slashes; Windows `relative()` is not.
+    const rel = relative(srcDir, path).split(sep).join('/');
+    files.push({ rel, source: readFileSync(path, 'utf8') });
   }
   return files;
 }

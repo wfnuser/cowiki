@@ -11,6 +11,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { APP_HEADER_HEIGHT, C, colorForSpaceId, shadows } from '@/lib/design';
+import { modifierKey } from '@/lib/platform';
 import { conceptIdFromPath, visiblePageTree } from '@/lib/okf-pages';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/lib/I18nContext';
@@ -175,7 +176,7 @@ export function SpacePanel({
 
       {/* Tree content — always visible regardless of active tab */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '4px 8px' }}>
-        {/* Search — opens the palette (⌘K) */}
+        {/* Search — opens the palette (⌘K / Ctrl+K) */}
         {!readOnly && (
           <button
             onClick={() => setSearchOpen(true)}
@@ -189,7 +190,7 @@ export function SpacePanel({
             <Search size={13} style={{ flexShrink: 0 }} />
             <span style={{ flex: 1 }}>{t('Search…')}</span>
             <span style={{ fontSize: 12, color: C.faint, opacity: 0.75, letterSpacing: '0.04em' }}>
-              ⌘ K
+              {modifierKey()}K
             </span>
           </button>
         )}
