@@ -20,6 +20,8 @@ use crate::okf::{self, DocumentKind};
 use crate::web_source::{self, WebSourceSnapshot};
 
 mod agent_changes;
+#[cfg(test)]
+mod benchmarks;
 mod comments;
 
 /// Stable error code for a page or asset that does not exist. Messaging is
