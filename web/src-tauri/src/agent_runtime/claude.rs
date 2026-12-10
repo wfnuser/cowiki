@@ -237,6 +237,33 @@ pub fn open(
     }
 }
 
+/// Strips the Space root from a path an Agent reported.
+///
+/// Windows canonical paths carry the verbatim `\\?\` prefix while a child
+/// reports `process.cwd()` without it, and Windows compares paths without
+/// case. A raw `Path::strip_prefix` therefore misses inside-Space paths and
+/// the UI would show an absolute path.
+fn strip_space_root(path: &Path, root: &Path) -> Option<String> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.display().to_string());
+    }
+    #[cfg(windows)]
+    {
+        let path_text = dunce::simplified(path).to_string_lossy().into_owned();
+        let root_text = dunce::simplified(root).to_string_lossy().into_owned();
+        if path_text.len() > root_text.len() {
+            let matches_root = path_text.get(..root_text.len()).is_some_and(|prefix| {
+                prefix == root_text || prefix.eq_ignore_ascii_case(&root_text)
+            });
+            let remainder = &path_text[root_text.len()..];
+            if matches_root && remainder.starts_with(['\\', '/']) {
+                return Some(remainder[1..].replace('\\', "/"));
+            }
+        }
+    }
+    None
+}
+
 fn sanitize(text: &str, limit: usize) -> String {
     keep_head(strip_terminal_control_sequences(text).trim(), limit).0
 }
@@ -333,8 +360,7 @@ impl ClaudeProvider {
         candidates
             .iter()
             .flatten()
-            .find_map(|root| Path::new(path).strip_prefix(root).ok())
-            .map(|relative| relative.display().to_string())
+            .find_map(|root| strip_space_root(Path::new(path), root))
             .filter(|relative| !relative.is_empty())
             .unwrap_or_else(|| path.to_string())
     }
