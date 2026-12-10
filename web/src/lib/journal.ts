@@ -290,11 +290,26 @@ function yamlString(value: string): string {
 }
 
 /** Body of a brand-new journal entry: the configured template or a light default. */
-export function newJournalBody(config: JournalConfig, date: Date, template: string | null, now = new Date()): string {
+export function newJournalBody(
+  config: JournalConfig,
+  date: Date,
+  template: string | null,
+  now = new Date(),
+  locale = 'en',
+): string {
   const title = formatDate(date, (config.format || DEFAULT_JOURNAL_CONFIG.format).split('/').at(-1) || 'YYYY-MM-DD');
   if (template !== null && template.trim()) {
     return withTitle(renderTemplate(template, date, title, now), title);
   }
+  // A new entry follows the app's language: an English heading and "Plan /
+  // Notes / Review" would be wrong on a Chinese desktop.
+  const chinese = locale.toLowerCase().startsWith('zh');
+  const heading = chinese
+    ? `${date.toLocaleDateString(locale, { year: 'numeric', month: 'long', day: 'numeric' })} ${date.toLocaleDateString(locale, { weekday: 'long' })}`
+    : formatDate(date, 'dddd, MMMM D, YYYY');
+  const sections = chinese
+    ? ['## 计划', '', '## 记录', '', '## 回顾', '']
+    : ['## Plan', '', '## Notes', '', '## Review', ''];
   return [
     '---',
     'type: Journal',
@@ -302,14 +317,9 @@ export function newJournalBody(config: JournalConfig, date: Date, template: stri
     `date: ${dateKey(date)}`,
     '---',
     '',
-    `# ${formatDate(date, 'dddd, MMMM D, YYYY')}`,
+    `# ${heading}`,
     '',
-    '## Plan',
-    '',
-    '## Notes',
-    '',
-    '## Review',
-    '',
+    ...sections,
   ].join('\n');
 }
 

@@ -345,3 +345,11 @@ test('cn() keeps a type-scale size next to a text colour', () => {
   assert.equal(cn('text-small', 'text-body'), 'text-body');
   assert.equal(cn('text-text', 'text-red'), 'text-red');
 });
+
+test('the editor caret follows the theme so dark mode still shows it', () => {
+  // drawSelection() draws the caret itself; CodeMirror's default border is
+  // black and stayed black under html.dark, which hid the caret on dark pages.
+  const theme = sourceOf('components/editor/theme.ts');
+  assert.match(theme, /'\.cm-cursor, \.cm-dropCursor': \{\s*borderLeftColor: C\.ink,/);
+  assert.doesNotMatch(theme, /borderLeft(?:Color)?: '?#[0-9a-f]{3,8}/i);
+});

@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, Info, TriangleAlert } from 'lucide-react';
 import type { ReactNode } from 'react';
 
+import { useI18n } from '@/lib/I18nContext';
 import { cn } from '@/lib/utils';
 
 type FeedbackTone = 'error' | 'warning' | 'success' | 'neutral';
@@ -36,6 +37,7 @@ export function InlineFeedback({
   compact?: boolean;
   className?: string;
 }) {
+  const { t } = useI18n();
   const Icon = toneIcons[tone];
   return (
     <div
@@ -50,16 +52,20 @@ export function InlineFeedback({
       <div className="flex items-start gap-2">
         <Icon className="mt-0.5 size-4 shrink-0" />
         <div className="min-w-0 flex-1">
-          <div className="font-medium leading-5">{title}</div>
+          <div className="flex flex-wrap items-start gap-x-2 gap-y-1">
+            <div className="min-w-0 flex-1 font-medium leading-5">{title}</div>
+            {action && (
+              <div className="ml-auto flex shrink-0 items-center gap-1">{action}</div>
+            )}
+          </div>
           {description && <p className="mt-0.5 text-current/80">{description}</p>}
           {details && (
             <details className="mt-1.5 text-caption text-current/70">
-              <summary className="cursor-pointer select-none">Technical details</summary>
+              <summary className="cursor-pointer select-none">{t('Technical details')}</summary>
               <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-words font-mono">{details}</pre>
             </details>
           )}
         </div>
-        {action && <div className="shrink-0">{action}</div>}
       </div>
     </div>
   );

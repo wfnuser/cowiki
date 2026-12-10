@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { agentApi } from '@/agent-api';
 import type { AgentKind } from '@/lib/agents';
+import { loadLocale, translate } from '@/lib/i18n';
 import {
   orderedSessions,
   type NativeReadiness,
@@ -85,7 +86,7 @@ export function useNativeReadiness() {
         protocol: null,
         version: null,
         account: null,
-        message: 'CoWiki could not check this Agent',
+        message: translate(loadLocale(), 'CoWiki could not check this Agent'),
         detail: cause instanceof Error ? cause.message : String(cause),
         canSignIn: false,
       }))
@@ -121,7 +122,11 @@ export function useNativeReadiness() {
       .onLogin((event) => {
         patch(event.agent, {
           signingIn: false,
-          loginMessage: event.status === 'completed' ? null : event.message ?? (event.status === 'cancelled' ? 'Sign-in was cancelled.' : 'Sign-in did not finish.'),
+          loginMessage: event.status === 'completed'
+            ? null
+            : event.message ?? (event.status === 'cancelled'
+              ? translate(loadLocale(), 'Sign-in was cancelled.')
+              : translate(loadLocale(), 'Sign-in did not finish.')),
         });
         void check(event.agent, true);
       })

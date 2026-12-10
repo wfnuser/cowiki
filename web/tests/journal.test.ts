@@ -76,6 +76,14 @@ test('default journal body has a dated title and plan/notes/review sections', ()
   assert.equal(newJournalBody(DEFAULT_JOURNAL_CONFIG, halloween, 'Day {{date}}'), 'Day 2026-10-31');
 });
 
+test('a new journal body follows the interface language', () => {
+  const body = newJournalBody(DEFAULT_JOURNAL_CONFIG, halloween, null, new Date(2026, 9, 31, 8, 5), 'zh-CN');
+  assert.match(body, /^---\ntype: Journal\ntitle: "2026-10-31"\ndate: 2026-10-31\n---/);
+  assert.match(body, /# 2026年10月31日 星期六/);
+  assert.match(body, /## 计划[\s\S]*## 记录[\s\S]*## 回顾/);
+  assert.doesNotMatch(body, /## Plan|## Notes|## Review/);
+});
+
 test('reads Obsidian daily-notes and periodic-notes settings', () => {
   assert.deepEqual(
     journalConfigFromObsidian({ folder: 'Daily/', format: 'YYYY-MM-DD', template: 'Templates/Daily' }),
