@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -29,7 +29,9 @@ function sourceFiles(): Array<{ rel: string; source: string }> {
   for (const entry of readdirSync(srcDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) continue;
     const path = join(entry.parentPath, entry.name);
-    files.push({ rel: relative(srcDir, path), source: readFileSync(path, 'utf8') });
+    // Allowlists are written with forward slashes; Windows `relative()` is not.
+    const rel = relative(srcDir, path).split(sep).join('/');
+    files.push({ rel, source: readFileSync(path, 'utf8') });
   }
   return files;
 }
@@ -342,4 +344,12 @@ test('cn() keeps a type-scale size next to a text colour', () => {
   assert.equal(cn('h-7 text-meta', 'text-text-tertiary hover:text-text'), 'h-7 text-meta text-text-tertiary hover:text-text');
   assert.equal(cn('text-small', 'text-body'), 'text-body');
   assert.equal(cn('text-text', 'text-red'), 'text-red');
+});
+
+test('the editor caret follows the theme so dark mode still shows it', () => {
+  // drawSelection() draws the caret itself; CodeMirror's default border is
+  // black and stayed black under html.dark, which hid the caret on dark pages.
+  const theme = sourceOf('components/editor/theme.ts');
+  assert.match(theme, /'\.cm-cursor, \.cm-dropCursor': \{\s*borderLeftColor: C\.ink,/);
+  assert.doesNotMatch(theme, /borderLeft(?:Color)?: '?#[0-9a-f]{3,8}/i);
 });

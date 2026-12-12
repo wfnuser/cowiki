@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useEffectEvent, useCallback, useMemo, useRef } from 'react';
 import { isSubmitEnter } from '@/lib/ime';
+import { modifierKey } from '@/lib/platform';
 import { useNavigate, useLocation, useNavigationType } from 'react-router-dom';
 import {
   Bot,
@@ -203,7 +204,7 @@ function mergePageTrees(main: PageMeta[], draft: PageMeta[]): PageMeta[] {
 }
 
 export function MainLayout() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [auth, setAuth] = useState(() => getCurrentAuth());
   const desktop = isDesktopClient();
   const navigate = useNavigate();
@@ -1254,7 +1255,7 @@ export function MainLayout() {
     const isCurrent = () => pluginSnapshot.current.space?.id === ws.id && pluginSnapshot.current.activation === activation;
     const features = spaceFeatures[ws.id] ?? await loadSpaceFeatures(ws);
     const pages = createSpacePageAdapter(pagePorts(ws, isCurrent), isCurrent);
-    return { pages, path: await ensureDatePage(pages, features.journal, new Date()) };
+    return { pages, path: await ensureDatePage(pages, features.journal, new Date(), new Date(), locale) };
   };
 
   const addTaskToToday = async (line: string) => {
@@ -2391,7 +2392,7 @@ export function MainLayout() {
             }}>
               <div
                 role="separator"
-                aria-label="Resize agent panel"
+                aria-label={t('Resize agent panel')}
                 aria-orientation="vertical"
                 aria-valuemin={320}
                 aria-valuemax={720}
@@ -2480,7 +2481,9 @@ export function MainLayout() {
               </Select>
               {newPageTemplates.length === 0 && showNewPage && (
                 <p className="mt-1.5 text-xs text-text-secondary">
-                  No templates yet. Pages in the <code>{(spaceFeatures[showNewPage.id] ?? DEFAULT_SPACE_FEATURES).templates.folder || 'Templates'}</code> folder appear here.
+                  {t('No templates yet. Pages in the {folder} folder appear here.', {
+                    folder: (spaceFeatures[showNewPage.id] ?? DEFAULT_SPACE_FEATURES).templates.folder || 'Templates',
+                  })}
                 </p>
               )}
             </div>
@@ -2680,15 +2683,16 @@ function CreateSpaceDialog({
   onSubmit: (event: React.FormEvent) => void;
   onImportObsidian?: () => void;
 }) {
+  const { t } = useI18n();
   const choice = (
     <div className="grid gap-2 mt-2">
-      <SpaceChoice icon={<HardDrive size={19} />} title="Create local Space" description="Start a new OKF knowledge space on this Mac." onClick={() => onModeChange('local')} />
+      <SpaceChoice icon={<HardDrive size={19} />} title={t('Create local Space')} description={t('Start a new OKF knowledge space on this computer.')} onClick={() => onModeChange('local')} />
       {onImportObsidian && (
-        <SpaceChoice icon={<BookMarked size={19} />} title="Import Obsidian vault" description="Copy a vault into a new Space with a compatibility report. The vault is not changed." onClick={onImportObsidian} />
+        <SpaceChoice icon={<BookMarked size={19} />} title={t('Import Obsidian vault')} description={t('Copy a vault into a new Space with a compatibility report. The vault is not changed.')} onClick={onImportObsidian} />
       )}
-      <SpaceChoice icon={<FolderInput size={19} />} title="Open a folder in place" description="Use an existing Markdown folder or Git repository directly. CoWiki adds folder indexes and page properties to it." onClick={() => onModeChange('import')} />
-      <SpaceChoice icon={<Cloud size={19} />} title="Create Cloud Space" description="Create locally and enable Cloud collaboration." disabled badge="Coming soon" />
-      <SpaceChoice icon={<UserPlus size={19} />} title="Join Cloud Space" description="Download a shared Space as a local copy." disabled badge="Coming soon" />
+      <SpaceChoice icon={<FolderInput size={19} />} title={t('Open a folder in place')} description={t('Use an existing Markdown folder or Git repository directly. CoWiki adds folder indexes and page properties to it.')} onClick={() => onModeChange('import')} />
+      <SpaceChoice icon={<Cloud size={19} />} title={t('Create Cloud Space')} description={t('Create locally and enable Cloud collaboration.')} disabled badge={t('Coming soon')} />
+      <SpaceChoice icon={<UserPlus size={19} />} title={t('Join Cloud Space')} description={t('Download a shared Space as a local copy.')} disabled badge={t('Coming soon')} />
     </div>
   );
 
@@ -2696,38 +2700,40 @@ function CreateSpaceDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{desktop ? (mode === 'choose' ? 'Add a Space' : mode === 'local' ? 'Create local Space' : 'Import a folder') : 'Create a Space'}</DialogTitle>
+          <DialogTitle>{desktop ? (mode === 'choose' ? t('Add a Space') : mode === 'local' ? t('Create local Space') : t('Import a folder')) : t('Create a Space')}</DialogTitle>
         </DialogHeader>
         {desktop && mode === 'choose' ? choice : (
           <form onSubmit={onSubmit} className="space-y-4 mt-2">
             {desktop && (
               <button type="button" onClick={() => onModeChange('choose')} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
-                <ChevronLeft size={14} /> Back
+                <ChevronLeft size={14} /> {t('Back')}
               </button>
             )}
             <div>
-              <label className="mb-1.5 block text-sm text-text-secondary">Space name</label>
-              <Input value={name} onChange={(event) => onNameChange(event.target.value)} placeholder="e.g. Research Notes" autoFocus />
+              <label className="mb-1.5 block text-sm text-text-secondary">{t('Space name')}</label>
+              <Input value={name} onChange={(event) => onNameChange(event.target.value)} placeholder={t('e.g. Research Notes')} autoFocus />
             </div>
             {desktop ? (
               <div>
                 <label className="mb-1.5 block text-sm text-text-secondary">
-                  {mode === 'local' ? 'Create inside' : 'Folder'}
+                  {mode === 'local' ? t('Create inside') : t('Folder')}
                 </label>
                 <button type="button" onClick={onChooseFolder} className="w-full rounded-md border px-3 py-2.5 text-left text-sm hover:bg-muted/50">
-                  {localPath || (mode === 'local' ? 'Choose a parent folder…' : 'Choose an existing folder…')}
+                  {localPath || (mode === 'local' ? t('Choose a parent folder…') : t('Choose an existing folder…'))}
                 </button>
                 <p className="mt-1.5 text-xs text-muted-foreground">
-                  {mode === 'local' ? `CoWiki will create “${name || 'Space name'}” here.` : 'Existing files stay in place and remain the source of truth.'}
+                  {mode === 'local'
+                    ? t('CoWiki will create “{name}” here.', { name: name || t('Space name') })
+                    : t('Existing files stay in place and remain the source of truth.')}
                 </p>
               </div>
             ) : (
               <input type="hidden" value={slug} onChange={(event) => onSlugChange(event.target.value)} />
             )}
             <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
+              <Button variant="outline" type="button" onClick={() => onOpenChange(false)}>{t('Cancel')}</Button>
               <Button type="submit" disabled={creating || !name.trim() || (desktop && !localPath)}>
-                {creating ? 'Creating…' : mode === 'import' ? 'Import' : 'Create'}
+                {creating ? t('Creating…') : mode === 'import' ? t('Import') : t('Create')}
               </Button>
             </div>
           </form>
@@ -2813,7 +2819,7 @@ function LocalSpaceEmptyState({
               background: `color-mix(in srgb, ${C.onAccent} 20%, transparent)`,
               font: '600 13px var(--font-sans)',
             }}>
-              ⌘O
+              {modifierKey()}O
             </kbd>
           )}
         </button>
@@ -2836,10 +2842,16 @@ function findDiffForPath(diffs: FileDiff[], path: string): FileDiff | undefined 
 }
 
 function isMissingLocalPageError(error: unknown): boolean {
-  const message = String(error).toLowerCase();
-  return message.includes('no such file or directory')
-    || message.includes('not found')
-    || message.includes('cannot find the file');
+  // The engine reports `cowiki:not_found`; exact legacy messages stay for older
+  // IPC paths. Do not treat arbitrary "(os error 2/3)" suffixes as absence:
+  // `os error 3` is ESRCH on POSIX and a wrapped error may hide another cause.
+  const text = String(error).trim();
+  return text === 'cowiki:not_found'
+    || text === 'No such file or directory (os error 2)'
+    || text === 'The system cannot find the file specified. (os error 2)'
+    || text === 'The system cannot find the path specified. (os error 3)'
+    || text === '系统找不到指定的文件。(os error 2)'
+    || text === '系统找不到指定的路径。(os error 3)';
 }
 
 // ── Discover View ──

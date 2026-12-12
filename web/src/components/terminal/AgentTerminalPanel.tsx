@@ -16,6 +16,9 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import { SUPPORTED_AGENTS } from '@/lib/agents';
+import { useI18n } from '@/lib/I18nContext';
+import type { TranslationKey } from '@/lib/i18n';
+import { isMacLike } from '@/lib/platform';
 import { createLocalAgentChange } from '@/api';
 import { APP_HEADER_HEIGHT, fonts, terminalTheme } from '@/lib/design';
 
@@ -95,6 +98,7 @@ export function AgentTerminalPanel({
   onClose,
   className,
 }: AgentTerminalPanelProps) {
+  const { t } = useI18n();
   const [tabState, setTabState] = useState<AgentTerminalTabsState>({
     activeTabId: null,
     tabs: [],
@@ -137,7 +141,7 @@ export function AgentTerminalPanel({
       if (readinessAction === 'blocked') {
         setLaunchFeedback((current) => ({
           ...current,
-          [agent]: readinessFeedback(agent, readinessResult),
+          [agent]: readinessFeedback(agent, readinessResult, t),
         }));
         return false;
       }
@@ -162,8 +166,8 @@ export function AgentTerminalPanel({
       setLaunchFeedback((current) => ({
         ...current,
         [agent]: {
-          title: `Could not start ${agentDisplayName(agent)}`,
-          description: 'Check the CLI and try again.',
+          title: t('Could not start {name}', { name: agentDisplayName(agent) }),
+          description: t('Check the CLI and try again.'),
           details: cause instanceof Error ? cause.message : String(cause),
         },
       }));
@@ -172,7 +176,7 @@ export function AgentTerminalPanel({
       pendingLaunchesRef.current.delete(launchKey);
       setPendingLaunches(new Set(pendingLaunchesRef.current));
     }
-  }, [checkReadiness, spaceSlug]);
+  }, [checkReadiness, spaceSlug, t]);
 
   useEffect(() => {
     if (!openRequest) return;
@@ -262,7 +266,7 @@ export function AgentTerminalPanel({
             variant="ghost"
             size="icon-xs"
             className="ml-1 text-text-tertiary"
-            aria-label="Collapse agent panel"
+            aria-label={t('Collapse agent panel')}
             onClick={onClose}
           >
             <PanelRightClose />
@@ -314,6 +318,7 @@ function AgentLaunchPage({
   pendingLaunches: ReadonlySet<string>;
   onCheck: (agent: AgentKind, force?: boolean) => Promise<AgentReadiness>;
 }) {
+  const { t } = useI18n();
   const [selectedAgent, setSelectedAgent] = useState(defaultAgent);
   const probeState = stateFor(selectedAgent);
   const readinessResult = probeState.readiness;
@@ -327,34 +332,34 @@ function AgentLaunchPage({
 
   const unavailable = readinessResult
     && (readinessResult.status === 'notInstalled' || readinessResult.status === 'broken')
-    ? readinessFeedback(selectedAgent, readinessResult)
+    ? readinessFeedback(selectedAgent, readinessResult, t)
     : null;
   const inlineFeedback = feedback[selectedAgent] ?? unavailable;
   const signedOut = readinessResult?.status === 'signedOut';
   const available = readinessResult?.status === 'available';
   const busy = checking || starting || signingIn;
   const buttonLabel = checking
-    ? `Checking ${agentDisplayName(selectedAgent)}…`
+    ? t('Checking {name}…', { name: agentDisplayName(selectedAgent) })
     : starting
-      ? `Starting ${agentDisplayName(selectedAgent)}…`
+      ? t('Starting {name}…', { name: agentDisplayName(selectedAgent) })
       : signingIn
-        ? `Opening sign-in…`
+        ? t('Opening sign-in…')
         : available
-          ? `Start ${agentDisplayName(selectedAgent)}`
+          ? t('Start {name}', { name: agentDisplayName(selectedAgent) })
           : signedOut
-            ? `Sign in to ${agentDisplayName(selectedAgent)}`
+            ? t('Sign in to {name}', { name: agentDisplayName(selectedAgent) })
             : readinessResult?.status === 'notInstalled'
-              ? `${agentDisplayName(selectedAgent)} not found`
-              : `${agentDisplayName(selectedAgent)} needs attention`;
+              ? t('{name} not found', { name: agentDisplayName(selectedAgent) })
+              : t('{name} needs attention', { name: agentDisplayName(selectedAgent) });
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-7 text-center">
       <div className="mb-4 flex size-12 items-center justify-center rounded-xl border border-accent/20 bg-accent-soft">
         <Bot className="size-6 text-accent" />
       </div>
-      <h2 className="text-base font-semibold text-text">Work with an agent</h2>
+      <h2 className="text-base font-semibold text-text">{t('Work with an agent')}</h2>
       <p className="mt-1.5 max-w-64 text-xs leading-relaxed text-text-tertiary">
-        Choose a local Agent CLI and start it in the Current Draft.
+        {t('Choose a local Agent CLI and start it in the Current Draft.')}
       </p>
       <AgentPicker selectedAgent={selectedAgent} onSelectAgent={setSelectedAgent} />
       <Button
@@ -401,6 +406,7 @@ function AgentPicker({
   selectedAgent: AgentKind;
   onSelectAgent: (agent: AgentKind) => void;
 }) {
+  const { t } = useI18n();
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -410,18 +416,18 @@ function AgentPicker({
         >
           <Bot className="mr-2 size-4 text-accent" />
           <span>
-            <span className="block text-caption font-medium text-text-tertiary">Agent</span>
+            <span className="block text-caption font-medium text-text-tertiary">{t('Agent')}</span>
             <span className="block text-xs font-semibold text-text">{agentDisplayName(selectedAgent)}</span>
           </span>
           <ChevronDown className="ml-auto size-3.5 text-text-tertiary" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="center" className="w-72">
-        <DropdownMenuLabel className="text-xs text-text-tertiary">Choose agent</DropdownMenuLabel>
+        <DropdownMenuLabel className="text-xs text-text-tertiary">{t('Choose agent')}</DropdownMenuLabel>
         {SUPPORTED_AGENTS.map((agent) => (
           <DropdownMenuItem key={agent} onSelect={() => onSelectAgent(agent)}>
             <Bot /> {agentDisplayName(agent)}
-            {agent === selectedAgent && <span className="ml-auto text-caption text-accent">Selected</span>}
+            {agent === selectedAgent && <span className="ml-auto text-caption text-accent">{t('Selected')}</span>}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>
@@ -429,21 +435,24 @@ function AgentPicker({
   );
 }
 
-function readinessFeedback(agent: AgentKind, readiness: AgentReadiness): LaunchFeedback {
+function readinessFeedback(agent: AgentKind, readiness: AgentReadiness, t: (key: TranslationKey, vars?: Record<string, string>) => string): LaunchFeedback {
   const name = agentDisplayName(agent);
   const details = [readiness.message, readiness.detail]
     .filter((value, index, values): value is string => Boolean(value) && values.indexOf(value) === index)
     .join('\n');
   if (readiness.status === 'notInstalled') {
+    const installHint = isMacLike()
+      ? t('make it available in your login shell')
+      : t('add its folder to your PATH');
     return {
-      title: `${name} isn’t available`,
-      description: `Install ${name}, make it available in your login shell, then check again.`,
+      title: t('{name} isn’t available', { name }),
+      description: t('Install {name}, {hint}, then check again.', { name, hint: installHint }),
       details: details || undefined,
     };
   }
   return {
-    title: `${name} needs attention`,
-    description: 'Check that the CLI can start normally, then try again.',
+    title: t('{name} needs attention', { name }),
+    description: t('Check that the CLI can start normally, then try again.'),
     details: details || undefined,
   };
 }
@@ -461,6 +470,7 @@ function NewViewMenu({
   pendingLaunches: ReadonlySet<string>;
   onCheck: (agent: AgentKind) => Promise<AgentReadiness>;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [attemptedAgent, setAttemptedAgent] = useState<AgentKind | null>(null);
 
@@ -495,13 +505,13 @@ function NewViewMenu({
           variant="ghost"
           size="icon-xs"
           className="shrink-0 text-text-tertiary"
-          aria-label="Open agent or view"
+          aria-label={t('Open agent or view')}
         >
           <Plus />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-48">
-        <DropdownMenuLabel className="text-xs text-text-tertiary">Current Draft</DropdownMenuLabel>
+        <DropdownMenuLabel className="text-xs text-text-tertiary">{t('Current Draft')}</DropdownMenuLabel>
         {SUPPORTED_AGENTS.map((agent) => (
           <DropdownMenuItem
             key={`live-${agent}`}
@@ -515,7 +525,7 @@ function NewViewMenu({
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        <DropdownMenuLabel className="text-xs text-text-tertiary">New Agent Change</DropdownMenuLabel>
+        <DropdownMenuLabel className="text-xs text-text-tertiary">{t('New Agent Change')}</DropdownMenuLabel>
         {SUPPORTED_AGENTS.map((agent) => (
           <DropdownMenuItem
             key={`background-${agent}`}
@@ -537,17 +547,17 @@ function NewViewMenu({
               details={attemptedFeedback.details}
               action={(
                 <Button size="xs" variant="outline" onClick={() => void onCheck(attemptedAgent)}>
-                  Check again
+                  {t('Check again')}
                 </Button>
               )}
             />
           </div>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuLabel className="text-xs text-text-tertiary">Views</DropdownMenuLabel>
-        <DropdownMenuItem disabled><FileText /> Files <span className="ml-auto text-caption">Soon</span></DropdownMenuItem>
-        <DropdownMenuItem disabled><History /> History <span className="ml-auto text-caption">Soon</span></DropdownMenuItem>
-        <DropdownMenuItem disabled><SquareTerminal /> Terminal <span className="ml-auto text-caption">Soon</span></DropdownMenuItem>
+        <DropdownMenuLabel className="text-xs text-text-tertiary">{t('Views')}</DropdownMenuLabel>
+        <DropdownMenuItem disabled><FileText /> {t('Files')} <span className="ml-auto text-caption">{t('Soon')}</span></DropdownMenuItem>
+        <DropdownMenuItem disabled><History /> {t('History')} <span className="ml-auto text-caption">{t('Soon')}</span></DropdownMenuItem>
+        <DropdownMenuItem disabled><SquareTerminal /> {t('Terminal')} <span className="ml-auto text-caption">{t('Soon')}</span></DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -566,6 +576,7 @@ function AgentTerminalInstance({
   active: boolean;
   onLoginFinished?: () => void;
 }) {
+  const { t } = useI18n();
   const cwd = tab.mode === 'background' ? tab.worktreePath! : spacePath;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -638,10 +649,12 @@ function AgentTerminalInstance({
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
-    terminal.writeln(`${tab.intent === 'login' ? 'Opening sign-in for' : 'Starting'} ${agentDisplayName(tab.agent)} in ${cwd}…`);
+    terminal.writeln(tab.intent === 'login'
+      ? t('Opening sign-in for {name} in {cwd}…', { name: agentDisplayName(tab.agent), cwd })
+      : t('Starting {name} in {cwd}…', { name: agentDisplayName(tab.agent), cwd }));
     fitAddonRef.current?.fit();
     void start({ cols: terminal.cols, rows: terminal.rows });
-  }, [cwd, start, tab.agent, tab.intent]);
+  }, [cwd, start, t, tab.agent, tab.intent]);
 
   useEffect(() => {
     if (!active) return;
@@ -653,8 +666,8 @@ function AgentTerminalInstance({
 
   useEffect(() => {
     if (!error) return;
-    terminalRef.current?.writeln(`\r\n[Unable to start ${agentDisplayName(tab.agent)}: ${error}]`);
-  }, [error, tab.agent]);
+    terminalRef.current?.writeln(`\r\n[${t('Unable to start {name}: {error}', { name: agentDisplayName(tab.agent), error })}]`);
+  }, [error, t, tab.agent]);
 
   return (
     <section
@@ -665,10 +678,10 @@ function AgentTerminalInstance({
         <span>{status}</span>
         <span className="ml-2 shrink-0 text-on-accent/55">
           {tab.intent === 'login'
-            ? 'Agent access'
+            ? t('Agent access')
             : tab.mode === 'background'
-              ? 'Background Change'
-              : 'Current Draft'}
+              ? t('Background Change')
+              : t('Current Draft')}
         </span>
         <span className="ml-2 truncate">{cwd}</span>
         <Button
@@ -676,7 +689,7 @@ function AgentTerminalInstance({
           variant="ghost"
           size="icon-xs"
           className="ml-auto text-on-accent/45 hover:bg-on-accent/10 hover:text-on-accent"
-          aria-label={`Restart ${agentDisplayName(tab.agent)}`}
+          aria-label={t('Restart {name}', { name: agentDisplayName(tab.agent) })}
           onClick={() => {
             const terminal = terminalRef.current;
             terminal?.reset();

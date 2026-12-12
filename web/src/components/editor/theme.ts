@@ -33,6 +33,15 @@ export const editorTheme = EditorView.theme({
     padding: '0',
     caretColor: C.ink,
   },
+  // drawSelection() hides the native caret and draws its own. CodeMirror's
+  // default cursor border is black and does not follow html.dark, so the caret
+  // vanished on a dark background. Colour it from the same token as the text.
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: C.ink,
+  },
+  '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
+    backgroundColor: 'color-mix(in srgb, var(--color-accent) 26%, transparent)',
+  },
   '.cm-line': { padding: '0' },
 
   // A blank line between blocks is the reader's gap between them; a block

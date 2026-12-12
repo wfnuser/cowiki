@@ -26,11 +26,19 @@ function message(error: unknown): string {
 }
 
 function missing(error: unknown): boolean {
-  // The current desktop IPC returns OS error strings rather than typed errors.
-  // Do NOT interpret arbitrary “not found” messages (e.g. Git errors) as absence.
+  // The engine now reports `cowiki:not_found` for absent pages, so the UI never
+  // parses localized OS messages. The exact legacy strings stay for older IPC
+  // paths; do not match arbitrary messages that merely end in an OS error
+  // number, because `os error 3` is ESRCH on POSIX and a wrapped higher-level
+  // error could carry an unrelated cause.
+  const text = message(error);
   return errorCode(error) === 'ENOENT'
-    || /^No such file or directory \(os error 2\)$/.test(message(error))
-    || /^The system cannot find the (?:file|path) specified\. \(os error [23]\)$/.test(message(error));
+    || text === 'cowiki:not_found'
+    || text === 'No such file or directory (os error 2)'
+    || text === 'The system cannot find the file specified. (os error 2)'
+    || text === 'The system cannot find the path specified. (os error 3)'
+    || text === '系统找不到指定的文件。(os error 2)'
+    || text === '系统找不到指定的路径。(os error 3)';
 }
 
 function markdownPath(path: string): void {

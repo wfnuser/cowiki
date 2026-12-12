@@ -17,6 +17,7 @@ import {
   sourceReadyLabel,
 } from '../lib/source-ingest';
 import { agentDisplayName, type AgentKind } from './terminal/terminal-contract';
+import { useI18n } from '@/lib/I18nContext';
 
 interface AddSourceDialogProps {
   open: boolean;
@@ -41,6 +42,7 @@ export function AddSourceDialog({
   onImported,
   onOrganize,
 }: AddSourceDialogProps) {
+  const { t } = useI18n();
   const desktop = isDesktopClient();
   const [activeTab, setActiveTab] = useState<SourceTab>('url');
   const [content, setContent] = useState('');
@@ -68,7 +70,7 @@ export function AddSourceDialog({
       setSelectedFiles((current) => [...new Set([...current, ...picked])]);
       setError('');
     } catch (err) {
-      setError(`Failed to choose files: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      setError(t('Failed to choose files: {error}', { error: err instanceof Error ? err.message : t('Unknown error') }));
     }
   };
 
@@ -92,7 +94,7 @@ export function AddSourceDialog({
         setError(result.error);
       }
     } catch (err) {
-      setError(`Failed to add sources: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      setError(t('Failed to add sources: {error}', { error: err instanceof Error ? err.message : t('Unknown error') }));
     } finally {
       setLoading(false);
     }
@@ -115,7 +117,7 @@ export function AddSourceDialog({
       setContent('');
       onImported();
     } catch (err) {
-      setError(`Failed to add source: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      setError(t('Failed to add source: {error}', { error: err instanceof Error ? err.message : t('Unknown error') }));
     } finally {
       setLoading(false);
     }
@@ -129,7 +131,7 @@ export function AddSourceDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>
-            Add Source to{' '}
+            {t('Add Source to')}{' '}
             <span className="text-foreground/70 italic">{workspaceName}</span>
           </DialogTitle>
         </DialogHeader>
@@ -140,24 +142,24 @@ export function AddSourceDialog({
               <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-green" />
               <div className="min-w-0">
                 <p className="font-medium">
-                  {importedSources.length} source{importedSources.length === 1 ? '' : 's'} imported
+                  {importedSources.length === 1 ? t('One source imported') : t('{count} sources imported', { count: importedSources.length })}
                 </p>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  {sourceImportStorageLabel(desktop)}
+                  {sourceImportStorageLabel(desktop, t)}
                 </p>
               </div>
             </div>
             {error && (
               <div className="rounded-lg border border-red/20 bg-red-soft p-3 text-sm text-red">
-                <p className="font-medium">Some files still need attention</p>
+                <p className="font-medium">{t('Some files still need attention')}</p>
                 <p className="mt-1 text-xs leading-relaxed">{error}</p>
               </div>
             )}
             {desktop && onOrganize && (
               <div>
-                <p className="text-sm font-medium">{sourceReadyLabel(defaultAgentName)}</p>
+                <p className="text-sm font-medium">{sourceReadyLabel(defaultAgentName, t)}</p>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  This opens an isolated Agent Change. You can review its knowledge edits before merging them into the Current Draft.
+                  {t('This opens an isolated Agent Change. You can review its knowledge edits before merging them into the Current Draft.')}
                 </p>
               </div>
             )}
@@ -170,8 +172,10 @@ export function AddSourceDialog({
                   onClick={() => { void handleSubmitFiles(); }}
                 >
                   {loading
-                    ? sourceImportProgressLabel('file', selectedFiles.length)
-                    : `Retry ${selectedFiles.length} failed file${selectedFiles.length === 1 ? '' : 's'}`}
+                    ? sourceImportProgressLabel('file', selectedFiles.length, t)
+                    : selectedFiles.length === 1
+                      ? t('Retry {count} failed file', { count: selectedFiles.length })
+                      : t('Retry {count} failed files', { count: selectedFiles.length })}
                 </Button>
               )}
               {desktop && onOrganize && (
@@ -183,11 +187,11 @@ export function AddSourceDialog({
                   }}
                 >
                   <Sparkles className="h-4 w-4" />
-                  Open {defaultAgentName} to organize
+                  {t('Open {agent} to organize', { agent: defaultAgentName })}
                 </Button>
               )}
               <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
-                Done
+                {t('Done')}
               </Button>
             </div>
           </div>
@@ -203,16 +207,16 @@ export function AddSourceDialog({
             <TabsList>
               <TabsTrigger value="text">
                 <Type className="h-4 w-4" />
-                Text
+                {t('Text')}
               </TabsTrigger>
               <TabsTrigger value="url">
                 <Link2 className="h-4 w-4" />
-                URL
+                {t('URL')}
               </TabsTrigger>
               {desktop && (
                 <TabsTrigger value="file">
                   <FileUp className="h-4 w-4" />
-                  File
+                  {t('File')}
                 </TabsTrigger>
               )}
             </TabsList>
@@ -221,7 +225,7 @@ export function AddSourceDialog({
               <Textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
-                placeholder="Paste or type your content here..."
+                placeholder={t('Paste or type your content here...')}
                 rows={8}
               />
             </TabsContent>
@@ -234,7 +238,7 @@ export function AddSourceDialog({
                 placeholder="https://example.com/article"
               />
               <p className="text-xs text-muted-foreground">
-                The page is captured as Markdown with its URL and capture time. Codex or Claude can then organize durable knowledge.
+                {t('The page is captured as Markdown with its URL and capture time. Codex or Claude can then organize durable knowledge.')}
               </p>
             </TabsContent>
 
@@ -242,7 +246,7 @@ export function AddSourceDialog({
               <TabsContent value="file" className="mt-3 space-y-3">
                 <Button type="button" variant="outline" onClick={() => { void handleChooseFiles(); }} className="w-full">
                   <FileUp className="h-4 w-4" />
-                  Choose files…
+                  {t('Choose files…')}
                 </Button>
                 {selectedFiles.length > 0 && (
                   <ul className="max-h-40 space-y-1 overflow-y-auto rounded-md border p-1.5">
@@ -253,7 +257,7 @@ export function AddSourceDialog({
                           type="button"
                           onClick={() => setSelectedFiles((current) => current.filter((p) => p !== path))}
                           className="shrink-0 text-muted-foreground hover:text-foreground"
-                          aria-label={`Remove ${fileName(path)}`}
+                          aria-label={t('Remove {name}', { name: fileName(path) })}
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
@@ -262,7 +266,7 @@ export function AddSourceDialog({
                   </ul>
                 )}
                 <p className="text-xs text-muted-foreground">
-                  PDF, Word, PowerPoint, and spreadsheet files are converted to text on import. Unsupported formats are reported per file.
+                  {t('PDF, Word, PowerPoint, and spreadsheet files are converted to text on import. Unsupported formats are reported per file.')}
                 </p>
               </TabsContent>
             )}
@@ -272,10 +276,10 @@ export function AddSourceDialog({
 
           <Button type="submit" disabled={!canSubmit || loading}>
             {loading
-              ? sourceImportProgressLabel(activeTab, selectedFiles.length)
+              ? sourceImportProgressLabel(activeTab, selectedFiles.length, t)
               : activeTab === 'file' && selectedFiles.length > 1
-                ? `Add ${selectedFiles.length} Sources`
-                : 'Add Source'}
+                ? t('Add {count} Sources', { count: selectedFiles.length })
+                : t('Add Source')}
           </Button>
         </form>
         )}

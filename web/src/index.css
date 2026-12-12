@@ -378,20 +378,35 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
 .journal-day-body, .journal-day-editor { flex: 1; cursor: text; }
 .journal-day-body :is(a, button, input, label, summary) { cursor: pointer; }
 .journal-day-placeholder { margin: 0; color: var(--color-text-faint); }
-/* An empty day: one bullet, drawn like a list bullet (index.css .prose li). */
-.journal-day-empty { position: relative; height: calc(var(--doc-line) * var(--doc-size)); cursor: text; }
-.journal-day-empty::before {
-  content: "";
-  position: absolute;
-  left: 9px;
-  top: calc(var(--doc-line) * var(--doc-size) / 2 - 2.5px);
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--color-text-faint);
+/* An empty day invites writing: a dashed composer line with a pencil, so the
+   place to start today's entry is obvious at a glance. */
+.journal-day-empty {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 7px 13px;
+  border: 1px dashed var(--color-border);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text-faint);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: text;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
 }
-.journal-day-empty:focus-visible { outline: none; }
-.journal-day-empty:focus-visible::before { background: var(--color-accent); }
+.journal-day-empty:hover {
+  border-color: var(--color-border-hover);
+  color: var(--color-text-secondary);
+  background: var(--color-bg-hover);
+}
+.journal-day-empty:focus-visible {
+  outline: none;
+  border-color: var(--color-accent);
+  color: var(--color-text-secondary);
+}
+.journal-day-empty-icon { flex: none; width: 15px; height: 15px; opacity: 0.75; }
 .journal-day-error { margin: 8px 0 0; color: var(--color-red); font-size: 13px; }
 /* Inside a day, headings (Plan, Notes…) are section labels under the date,
    the same size whether the day is read or edited. */
