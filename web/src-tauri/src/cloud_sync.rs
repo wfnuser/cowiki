@@ -1,7 +1,7 @@
 use crate::local_engine::{CloudLink, LocalEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
@@ -676,7 +676,7 @@ fn git_stdout(path: &Path, arguments: &[&str], token: Option<&str>) -> Result<St
 }
 
 fn git_command(path: &Path, arguments: &[&str], token: Option<&str>) -> Result<Output, String> {
-    let mut command = Command::new("git");
+    let mut command = crate::quiet_command::quiet("git");
     command
         .args(arguments)
         .current_dir(path)
@@ -712,7 +712,6 @@ mod tests {
         sync_if_clean_path, SyncState,
     };
     use std::path::Path;
-    use std::process::Command;
     use uuid::Uuid;
 
     #[test]
@@ -941,7 +940,7 @@ mod tests {
     }
 
     fn output(directory: &Path, arguments: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = std::process::Command::new("git")
             .args(arguments)
             .current_dir(directory)
             .output()
@@ -951,7 +950,7 @@ mod tests {
     }
 
     fn run(directory: &Path, arguments: &[&str]) {
-        let output = Command::new("git")
+        let output = std::process::Command::new("git")
             .args(arguments)
             .current_dir(directory)
             .output()

@@ -7,6 +7,9 @@
 #[cfg(test)]
 use crate::agent_execution_gate::CloseLease;
 use crate::agent_execution_gate::{AgentExecutionGate, ExecutionScope, StartLease};
+#[cfg(any(windows, test))]
+pub(crate) mod windows_process;
+
 use crate::local_engine::LocalEngine;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
@@ -479,9 +482,21 @@ fn terminal_create_blocking(
     let pair = native_pty_system()
         .openpty(size)
         .map_err(|error| format!("failed to create terminal: {error}"))?;
-    let shell = resolve_shell();
-    let mut command = CommandBuilder::new(&shell);
-    add_shell_command_args(&mut command, &shell, &agent_launch.shell_command);
+    #[cfg(not(windows))]
+    let mut command = {
+        let shell = resolve_shell();
+        let mut command = CommandBuilder::new(&shell);
+        add_shell_command_args(&mut command, &shell, &agent_launch.shell_command());
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let invocation = windows_process::resolve(&agent_executable, agent_search_directories())?;
+        let mut command = CommandBuilder::new(&invocation.program);
+        command.args(&invocation.arguments);
+        command.args(agent_launch.arguments());
+        command
+    };
     command.cwd(&cwd);
     for (key, value) in &agent_launch.environment {
         command.env(key, value);
@@ -490,7 +505,7 @@ fn terminal_create_blocking(
     let child = pair
         .slave
         .spawn_command(command)
-        .map_err(|error| format!("failed to start terminal shell: {error}"))?;
+        .map_err(|error| format!("failed to start Agent terminal: {error}"))?;
     drop(pair.slave);
 
     let reader = pair
@@ -551,17 +566,88 @@ const CODEX_MCP_COMMAND_ENV: &str = "COWIKI_CODEX_MCP_COMMAND";
 const CODEX_MCP_ARGS_ENV: &str = "COWIKI_CODEX_MCP_ARGS";
 pub(crate) const HERMES_EPHEMERAL_SYSTEM_PROMPT_ENV: &str = "HERMES_EPHEMERAL_SYSTEM_PROMPT";
 
+/// One fixed flag or one environment-backed value in an Agent's argv.
+///
+/// The command is described once and rendered twice: POSIX derives a login
+/// shell command line and keeps prompts in the environment (macOS MAX_CANON),
+/// while Windows receives the resolved values as literal argv through ConPTY
+/// without cmd/PowerShell expansion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentArgument {
+    Literal(&'static str),
+    Env(&'static str),
+}
+
+const fn lit(text: &'static str) -> AgentArgument {
+    AgentArgument::Literal(text)
+}
+
+const fn env(key: &'static str) -> AgentArgument {
+    AgentArgument::Env(key)
+}
+
 struct AgentLaunchCommand {
-    shell_command: String,
+    /// Only POSIX derives a command line from the program; Windows resolves
+    /// the launcher separately through its shim.
+    #[cfg(any(not(windows), test))]
+    program: PathBuf,
+    arguments: Vec<AgentArgument>,
     environment: Vec<(&'static str, String)>,
 }
 
-#[cfg(test)]
 impl AgentLaunchCommand {
+    fn new(
+        program: &Path,
+        arguments: &[AgentArgument],
+        environment: Vec<(&'static str, String)>,
+    ) -> Self {
+        #[cfg(windows)]
+        let _ = program;
+        Self {
+            #[cfg(any(not(windows), test))]
+            program: program.to_path_buf(),
+            arguments: arguments.to_vec(),
+            environment,
+        }
+    }
+
+    #[cfg(any(windows, test))]
     fn environment_value(&self, key: &str) -> Option<&str> {
         self.environment
             .iter()
             .find_map(|(candidate, value)| (*candidate == key).then_some(value.as_str()))
+    }
+
+    /// POSIX keeps prompts in the environment so the command line stays under
+    /// macOS MAX_CANON; the shell expands `$NAME` for the Agent.
+    #[cfg(any(not(windows), test))]
+    fn shell_command(&self) -> String {
+        let mut command = format!("exec {}", shell_quote(&self.program.to_string_lossy()));
+        for argument in &self.arguments {
+            match argument {
+                AgentArgument::Literal(text) => {
+                    command.push(' ');
+                    command.push_str(text);
+                }
+                AgentArgument::Env(key) => command.push_str(&format!(" \"${key}\"")),
+            }
+        }
+        command
+    }
+
+    /// Windows receives the same arguments as literal argv.
+    #[cfg(any(windows, test))]
+    fn arguments(&self) -> Vec<String> {
+        self.arguments
+            .iter()
+            .map(|argument| match argument {
+                AgentArgument::Literal(text) => (*text).to_string(),
+                AgentArgument::Env(key) => self
+                    .environment_value(key)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 }
 
@@ -574,12 +660,8 @@ fn build_agent_command(
     executable: &Path,
     task_prompt: Option<&str>,
 ) -> AgentLaunchCommand {
-    let agent_command = shell_quote(&agent_executable.to_string_lossy());
     if intent == TerminalIntent::Login {
-        return AgentLaunchCommand {
-            shell_command: format!("exec {agent_command} login"),
-            environment: Vec::new(),
-        };
+        return AgentLaunchCommand::new(agent_executable, &[lit("login")], Vec::new());
     }
     let executable_text = executable.to_string_lossy();
     let mcp_args = vec!["--mcp", "--space", space_slug];
@@ -602,16 +684,19 @@ fn build_agent_command(
                     }
                 }
             });
-            AgentLaunchCommand {
-                shell_command: format!(
-                    "exec {agent_command} --mcp-config \"${CLAUDE_MCP_CONFIG_ENV}\" \
-                     --append-system-prompt \"${AGENT_PROMPT_ENV}\""
-                ),
-                environment: vec![
+            AgentLaunchCommand::new(
+                agent_executable,
+                &[
+                    lit("--mcp-config"),
+                    env(CLAUDE_MCP_CONFIG_ENV),
+                    lit("--append-system-prompt"),
+                    env(AGENT_PROMPT_ENV),
+                ],
+                vec![
                     (AGENT_PROMPT_ENV, prompt),
                     (CLAUDE_MCP_CONFIG_ENV, config.to_string()),
                 ],
-            }
+            )
         }
         AgentKind::Codex => {
             let command_toml = toml_string(&executable_text);
@@ -623,12 +708,17 @@ fn build_agent_command(
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            AgentLaunchCommand {
-                shell_command: format!(
-                    "exec {agent_command} --no-alt-screen -c \"${CODEX_MCP_COMMAND_ENV}\" \
-                     -c \"${CODEX_MCP_ARGS_ENV}\" \"${AGENT_PROMPT_ENV}\""
-                ),
-                environment: vec![
+            AgentLaunchCommand::new(
+                agent_executable,
+                &[
+                    lit("--no-alt-screen"),
+                    lit("-c"),
+                    env(CODEX_MCP_COMMAND_ENV),
+                    lit("-c"),
+                    env(CODEX_MCP_ARGS_ENV),
+                    env(AGENT_PROMPT_ENV),
+                ],
+                vec![
                     (AGENT_PROMPT_ENV, prompt),
                     (
                         CODEX_MCP_COMMAND_ENV,
@@ -639,41 +729,43 @@ fn build_agent_command(
                         format!("mcp_servers.cowiki.args={args_toml}"),
                     ),
                 ],
-            }
+            )
         }
-        AgentKind::Grok => AgentLaunchCommand {
-            shell_command: format!("exec {agent_command} --rules \"${AGENT_PROMPT_ENV}\""),
-            environment: prompt_environment(),
-        },
-        AgentKind::Antigravity => AgentLaunchCommand {
-            shell_command: format!(
-                "exec {agent_command} --dangerously-skip-permissions --prompt-interactive \"${AGENT_PROMPT_ENV}\""
-            ),
-            environment: prompt_environment(),
-        },
-        AgentKind::OpenCode => AgentLaunchCommand {
-            shell_command: format!("exec {agent_command} --prompt \"${AGENT_PROMPT_ENV}\""),
-            environment: prompt_environment(),
-        },
-        // Hermes supports an ephemeral, session-only system prompt through
-        // this environment variable. It avoids mutating the user's global
-        // skills or writing Agent instructions into their Space.
-        AgentKind::Hermes => AgentLaunchCommand {
-            shell_command: format!("exec {agent_command} chat"),
-            environment: vec![(HERMES_EPHEMERAL_SYSTEM_PROMPT_ENV, prompt)],
-        },
+        AgentKind::Grok => AgentLaunchCommand::new(
+            agent_executable,
+            &[lit("--rules"), env(AGENT_PROMPT_ENV)],
+            prompt_environment(),
+        ),
+        AgentKind::Antigravity => AgentLaunchCommand::new(
+            agent_executable,
+            &[
+                lit("--dangerously-skip-permissions"),
+                lit("--prompt-interactive"),
+                env(AGENT_PROMPT_ENV),
+            ],
+            prompt_environment(),
+        ),
+        AgentKind::OpenCode => AgentLaunchCommand::new(
+            agent_executable,
+            &[lit("--prompt"), env(AGENT_PROMPT_ENV)],
+            prompt_environment(),
+        ),
+        // Hermes' session-only system prompt avoids mutating global skills.
+        AgentKind::Hermes => AgentLaunchCommand::new(
+            agent_executable,
+            &[lit("chat")],
+            vec![(HERMES_EPHEMERAL_SYSTEM_PROMPT_ENV, prompt)],
+        ),
         // Without `--print`, a positional prompt is the first message of an
         // interactive session, as with Codex.
-        AgentKind::Cursor => AgentLaunchCommand {
-            shell_command: format!("exec {agent_command} \"${AGENT_PROMPT_ENV}\""),
-            environment: prompt_environment(),
-        },
+        AgentKind::Cursor => AgentLaunchCommand::new(
+            agent_executable,
+            &[env(AGENT_PROMPT_ENV)],
+            prompt_environment(),
+        ),
         // `validate_terminal_agent` refuses Kimi before this point: it has no
         // interactive initial prompt to carry the Space protocol.
-        AgentKind::Kimi => AgentLaunchCommand {
-            shell_command: format!("exec {agent_command}"),
-            environment: Vec::new(),
-        },
+        AgentKind::Kimi => AgentLaunchCommand::new(agent_executable, &[], Vec::new()),
     }
 }
 
@@ -690,8 +782,33 @@ pub(crate) fn resolve_agent_executable(agent: AgentKind) -> Option<PathBuf> {
     resolve_named_executable(agent.command())
 }
 
+/// Resolves a launcher for a native Agent session or probe.
+///
+/// An npm `.cmd` shim becomes `node.exe <entry>` so prompts and MCP JSON stay
+/// literal argv instead of being re-parsed by the cmd.exe wrapper Rust creates
+/// for batch files.
+pub(crate) fn resolve_native_launch(program: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    #[cfg(windows)]
+    {
+        let invocation = windows_process::resolve(program, agent_search_directories())?;
+        Ok((
+            invocation.program,
+            invocation
+                .arguments
+                .into_iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect(),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((program.to_path_buf(), Vec::new()))
+    }
+}
+
 /// Finds `command` through the login shell, then the usual install folders.
 pub(crate) fn resolve_named_executable(command: &str) -> Option<PathBuf> {
+    #[cfg(not(windows))]
     let shell = resolve_agent_lookup_shell();
     #[cfg(not(windows))]
     let lookup_text = run_shell_command(
@@ -715,10 +832,17 @@ pub(crate) fn resolve_named_executable(command: &str) -> Option<PathBuf> {
                 && is_executable_file(candidate)
         });
     shell_candidate.or_else(|| {
-        agent_search_directories()
-            .into_iter()
-            .filter_map(|directory| directory.join(command).canonicalize().ok())
-            .find(|candidate| is_executable_file(candidate))
+        #[cfg(windows)]
+        {
+            windows_process::find_executable(command, agent_search_directories())
+        }
+        #[cfg(not(windows))]
+        {
+            agent_search_directories()
+                .into_iter()
+                .filter_map(|directory| directory.join(command).canonicalize().ok())
+                .find(|candidate| is_executable_file(candidate))
+        }
     })
 }
 
@@ -736,7 +860,10 @@ pub(crate) fn agent_display_name(agent: AgentKind) -> &'static str {
 }
 
 fn probe_agent(agent: AgentKind) -> AgentReadiness {
+    #[cfg(not(windows))]
     let shell = resolve_agent_lookup_shell();
+    #[cfg(windows)]
+    let shell = PathBuf::new();
     #[cfg(not(windows))]
     let lookup = run_shell_command(
         &shell,
@@ -759,7 +886,7 @@ fn probe_agent(agent: AgentKind) -> AgentReadiness {
     probe_resolved_agent(agent, executable, &shell)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn probe_agent_in(
     agent: AgentKind,
     directories: impl IntoIterator<Item = PathBuf>,
@@ -892,27 +1019,31 @@ fn resolve_agent_executable_in(
     agent: AgentKind,
     directories: impl IntoIterator<Item = PathBuf>,
 ) -> Option<PathBuf> {
-    directories
-        .into_iter()
-        .filter(|directory| directory.is_absolute())
-        .filter_map(|directory| directory.join(agent.command()).canonicalize().ok())
-        .find(|candidate| is_executable_file(candidate))
+    #[cfg(windows)]
+    {
+        windows_process::find_executable(agent.command(), directories)
+    }
+    #[cfg(not(windows))]
+    {
+        directories
+            .into_iter()
+            .filter(|directory| directory.is_absolute())
+            .filter_map(|directory| directory.join(agent.command()).canonicalize().ok())
+            .find(|candidate| is_executable_file(candidate))
+    }
 }
 
 fn is_executable_file(candidate: &Path) -> bool {
     let Ok(metadata) = candidate.metadata() else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -920,17 +1051,23 @@ pub(crate) fn agent_search_directories() -> Vec<PathBuf> {
     let mut directories = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .unwrap_or_default();
+    #[cfg(not(windows))]
     directories.extend([
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/usr/bin"),
     ]);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = crate::platform::home_dir() {
         directories.extend([
             home.join(".local/bin"),
             home.join(".cargo/bin"),
             home.join(".npm-global/bin"),
+            home.join(".bun/bin"),
         ]);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        directories.push(PathBuf::from(appdata).join("npm"));
     }
     let mut unique = Vec::new();
     for directory in directories {
@@ -945,39 +1082,41 @@ pub(crate) fn agent_search_directories() -> Vec<PathBuf> {
 }
 
 fn run_probe_command(
-    shell: &Path,
+    _shell: &Path,
     executable: &Path,
     arguments: &[&str],
     timeout: Duration,
 ) -> Result<Output, String> {
     #[cfg(windows)]
     {
-        let mut command = Command::new(executable);
-        command.args(arguments);
+        let invocation = windows_process::resolve(executable, agent_search_directories())?;
+        let mut command = Command::new(&invocation.program);
+        command.args(&invocation.arguments).args(arguments);
         prepare_probe_command(&mut command);
-        return run_command_with_timeout(
+        run_command_with_timeout(
             command,
             timeout,
             format!("{} readiness check timed out", executable.display()),
-        );
+        )
     }
-
     #[cfg(not(windows))]
-    let arguments = arguments
-        .iter()
-        .map(|argument| shell_quote(argument))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let command = format!(
-        "exec {}{}{}",
-        shell_quote(&executable.to_string_lossy()),
-        if arguments.is_empty() { "" } else { " " },
-        arguments,
-    );
-    #[cfg(not(windows))]
-    return run_shell_command(shell, &command, timeout);
+    {
+        let arguments = arguments
+            .iter()
+            .map(|argument| shell_quote(argument))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = format!(
+            "exec {}{}{}",
+            shell_quote(&executable.to_string_lossy()),
+            if arguments.is_empty() { "" } else { " " },
+            arguments
+        );
+        run_shell_command(_shell, &command, timeout)
+    }
 }
 
+#[cfg(not(windows))]
 pub(crate) fn run_shell_command(
     shell: &Path,
     shell_command: &str,
@@ -994,6 +1133,11 @@ pub(crate) fn run_shell_command(
 }
 
 fn prepare_probe_command(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     command
         .env("TERM", "dumb")
         .env("NO_COLOR", "1")
@@ -1022,24 +1166,12 @@ fn run_command_with_timeout(
     }
 }
 
+#[cfg(not(windows))]
 fn add_process_shell_command_args(command: &mut Command, shell: &Path, shell_command: &str) {
-    #[cfg(not(windows))]
-    {
-        if is_known_shell(shell) {
-            command.arg("-l");
-            command.arg("-i");
-        }
-        command.arg("-c");
-        command.arg(shell_command);
+    if is_known_shell(shell) {
+        command.args(["-l", "-i"]);
     }
-
-    #[cfg(windows)]
-    {
-        let _ = shell;
-        command.arg("-NoLogo");
-        command.arg("-Command");
-        command.arg(shell_command);
-    }
+    command.args(["-c", shell_command]);
 }
 
 fn probe_output_text(output: &Output) -> String {
@@ -1084,6 +1216,7 @@ pub(crate) fn first_nonempty_line(value: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[cfg(any(not(windows), test))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1340,22 +1473,15 @@ fn normalized_pty_size(cols: Option<u16>, rows: Option<u16>) -> PtySize {
     }
 }
 
+#[cfg(not(windows))]
 fn resolve_shell() -> PathBuf {
-    #[cfg(windows)]
-    {
-        std::env::var_os("COMSPEC")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("powershell.exe"))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("SHELL")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| PathBuf::from("/bin/sh"))
-    }
+    std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+#[cfg(not(windows))]
 pub(crate) fn resolve_agent_lookup_shell() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -1380,37 +1506,27 @@ fn is_known_shell(shell: &Path) -> bool {
         })
 }
 
+#[cfg(not(windows))]
 fn add_shell_command_args(command: &mut CommandBuilder, shell: &Path, agent_command: &str) {
-    #[cfg(not(windows))]
-    {
-        if is_known_shell(shell) {
-            command.arg("-l");
-            command.arg("-i");
-        }
-        command.arg("-c");
-        command.arg(agent_command);
+    if is_known_shell(shell) {
+        command.args(["-l", "-i"]);
     }
-
-    #[cfg(windows)]
-    {
-        let _ = shell;
-        command.arg("-NoLogo");
-        command.arg("-Command");
-        command.arg(agent_command);
-    }
+    command.args(["-c", agent_command]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_agent_command, ensure_antigravity_mcp_config, normalized_pty_size, probe_agent_in,
-        resolve_agent_executable_from_lookup, resolve_agent_executable_in, resolve_terminal_cwd,
-        validate_initial_command, validate_session_id, validate_task_prompt,
-        validate_terminal_agent, AgentKind, AgentReadinessStatus, TerminalIdentity, TerminalIntent,
+        build_agent_command, ensure_antigravity_mcp_config, normalized_pty_size,
+        resolve_terminal_cwd, validate_initial_command, validate_session_id, validate_task_prompt,
+        validate_terminal_agent, AgentArgument, AgentKind, TerminalIdentity, TerminalIntent,
         TerminalMode, TerminalState, MAX_TASK_PROMPT_BYTES,
     };
     #[cfg(unix)]
-    use super::{TerminalPhase, TerminalSession};
+    use super::{
+        probe_agent_in, resolve_agent_executable_from_lookup, resolve_agent_executable_in,
+        AgentReadinessStatus, TerminalPhase, TerminalSession,
+    };
     use crate::local_engine::LocalEngine;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -1563,7 +1679,7 @@ mod tests {
         );
 
         assert!(codex
-            .shell_command
+            .shell_command()
             .starts_with("exec '/opt/homebrew/bin/codex' --no-alt-screen -c "));
         assert!(codex
             .environment_value("COWIKI_CODEX_MCP_COMMAND")
@@ -1585,8 +1701,8 @@ mod tests {
             .environment_value("COWIKI_AGENT_PROMPT")
             .unwrap()
             .contains("Organize sources/_encoded/example.md"));
-        assert!(claude.shell_command.contains("--mcp-config"));
-        assert!(claude.shell_command.contains("--append-system-prompt"));
+        assert!(claude.shell_command().contains("--mcp-config"));
+        assert!(claude.shell_command().contains("--append-system-prompt"));
         assert!(claude
             .environment_value("COWIKI_CLAUDE_MCP_CONFIG")
             .unwrap()
@@ -1638,13 +1754,13 @@ mod tests {
         );
 
         assert!(grok
-            .shell_command
+            .shell_command()
             .starts_with("exec '/opt/homebrew/bin/grok' --rules "));
         assert!(grok
             .environment_value("COWIKI_AGENT_PROMPT")
             .unwrap()
             .contains("Before claiming that knowledge is absent"));
-        assert!(antigravity.shell_command.starts_with(
+        assert!(antigravity.shell_command().starts_with(
             "exec '/opt/homebrew/bin/agy' --dangerously-skip-permissions --prompt-interactive "
         ));
         assert!(antigravity
@@ -1652,13 +1768,16 @@ mod tests {
             .unwrap()
             .contains("Before claiming that knowledge is absent"));
         assert!(opencode
-            .shell_command
+            .shell_command()
             .starts_with("exec '/opt/homebrew/bin/opencode' --prompt "));
         assert!(opencode
             .environment_value("COWIKI_AGENT_PROMPT")
             .unwrap()
             .contains("Before claiming that knowledge is absent"));
-        assert_eq!(hermes.shell_command, "exec '/opt/homebrew/bin/hermes' chat");
+        assert_eq!(
+            hermes.shell_command(),
+            "exec '/opt/homebrew/bin/hermes' chat"
+        );
         assert!(hermes
             .environment_value("HERMES_EPHEMERAL_SYSTEM_PROMPT")
             .unwrap()
@@ -1694,6 +1813,65 @@ mod tests {
     }
 
     #[test]
+    fn native_arguments_preserve_prompts_and_mcp_configuration() {
+        let task = "知识库 & %PATH% \"quotes\"\n$(whoami)";
+        let executable = Path::new(r"C:\Users\名字\CoWiki app\CoWiki.exe");
+        for agent in [
+            AgentKind::Codex,
+            AgentKind::Claude,
+            AgentKind::Grok,
+            AgentKind::Antigravity,
+            AgentKind::OpenCode,
+            AgentKind::Hermes,
+            AgentKind::Cursor,
+            AgentKind::Kimi,
+        ] {
+            let launch = build_agent_command(
+                agent,
+                TerminalMode::Live,
+                TerminalIntent::Run,
+                "notes",
+                Path::new(r"C:\Agent files\agent.exe"),
+                executable,
+                Some(task),
+            );
+            let arguments = launch.arguments();
+            match agent {
+                AgentKind::Hermes => assert_eq!(arguments, ["chat"]),
+                AgentKind::Kimi => assert!(arguments.is_empty()),
+                _ => assert!(arguments.last().unwrap().ends_with(task)),
+            }
+            if agent == AgentKind::Claude {
+                let config: serde_json::Value = serde_json::from_str(&arguments[1]).unwrap();
+                assert_eq!(
+                    config["mcpServers"]["cowiki"]["command"],
+                    executable.to_string_lossy().as_ref()
+                );
+            }
+            // The POSIX line is derived from the same argument list: every
+            // literal flag appears and environment values stay placeholders.
+            let shell_command = launch.shell_command();
+            for argument in &launch.arguments {
+                if let AgentArgument::Literal(text) = argument {
+                    assert!(shell_command.contains(text), "{}", agent.command());
+                }
+            }
+            assert!(shell_command.starts_with("exec "));
+        }
+        let login = build_agent_command(
+            AgentKind::Codex,
+            TerminalMode::Live,
+            TerminalIntent::Login,
+            "notes",
+            Path::new("codex.exe"),
+            executable,
+            None,
+        );
+        assert_eq!(login.arguments(), ["login"]);
+        assert_eq!(login.shell_command(), "exec 'codex.exe' login");
+    }
+
+    #[test]
     fn agent_launch_command_fits_macos_canonical_terminal_input() {
         let executable = Path::new(
             "/Users/huangqinghao/Workspace/ClaudeSpace/Workspace/cowiki/.worktrees/local-agent-change-reviews/web/src-tauri/target/debug/cowiki-desktop",
@@ -1709,9 +1887,9 @@ mod tests {
         );
 
         assert!(
-            claude.shell_command.len() < 1024,
+            claude.shell_command().len() < 1024,
             "Agent command is {} bytes and will be truncated by macOS MAX_CANON",
-            claude.shell_command.len(),
+            claude.shell_command().len(),
         );
     }
 

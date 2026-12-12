@@ -50,7 +50,12 @@ export function InlineFeedback({
       <div className="flex items-start gap-2">
         <Icon className="mt-0.5 size-4 shrink-0" />
         <div className="min-w-0 flex-1">
-          <div className="font-medium leading-5">{title}</div>
+          <div className="flex flex-wrap items-start gap-x-2 gap-y-1">
+            <div className="min-w-0 flex-1 font-medium leading-5">{title}</div>
+            {action && (
+              <div className="ml-auto flex shrink-0 items-center gap-1">{action}</div>
+            )}
+          </div>
           {description && <p className="mt-0.5 text-current/80">{description}</p>}
           {details && (
             <details className="mt-1.5 text-caption text-current/70">
@@ -59,7 +64,6 @@ export function InlineFeedback({
             </details>
           )}
         </div>
-        {action && <div className="shrink-0">{action}</div>}
       </div>
     </div>
   );
