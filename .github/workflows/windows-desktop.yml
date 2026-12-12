@@ -1,0 +1,119 @@
+name: Windows Desktop
+
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+  push:
+    tags:
+      - "desktop-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web/src-tauri -> target
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint frontend
+        run: npm run lint
+      - name: Test frontend contracts and components
+        run: npm test
+      - name: Build frontend
+        run: npm run build
+      - name: Check Rust formatting
+        run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Test Tauri shell on native Windows
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Assert Windows-specific tests are collected
+        shell: pwsh
+        run: |
+          $list = cargo test --locked --manifest-path src-tauri/Cargo.toml -- --list
+          $required = @(
+            'unicode_space_paths_survive_review_background_merge_and_reopen',
+            'windows_drive_and_unc_paths_cannot_be_used_as_relative_content_paths',
+            'long_space_paths_report_a_clear_windows_limit',
+            'native_arguments_preserve_prompts_and_mcp_configuration',
+            'native_launch_resolves_an_npm_shim_to_node',
+            'extensionless_node_entrypoints_require_a_node_shebang',
+            'resolves_native_and_npm_launchers_without_a_shell',
+            'rejects_missing_node_unrecognized_and_escaping_shims',
+            'shutdown_ends_agent_grandchildren_through_the_job_object',
+            'loopback_callback_waits_for_a_request_after_the_browser_connects',
+            'clamps_terminal_dimensions'
+          )
+          foreach ($name in $required) {
+            if (-not ($list -match [regex]::Escape($name))) {
+              throw "Windows test was not collected: $name"
+            }
+          }
+      - name: ConPTY smoke
+        timeout-minutes: 10
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml native_conpty_supports_input_output_resize_and_exit -- --ignored --nocapture
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Test knowledge crate
+        working-directory: .
+        run: |
+          cargo fmt --all --manifest-path crates/cowiki-knowledge/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/cowiki-knowledge/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo test --manifest-path crates/cowiki-knowledge/Cargo.toml --all-features
+      - name: Build unsigned x64 NSIS installer
+        run: npm run desktop:build -- --target x86_64-pc-windows-msvc --bundles nsis
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-FileHash -Algorithm SHA256 (Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe) |
+            ForEach-Object { "$($_.Hash.ToLower())  $($_.Path | Split-Path -Leaf)" } |
+            Out-File SHA256SUMS.txt
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoWiki-Windows-x64
+          path: |
+            web/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            web/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CoWiki-Windows-x64
+          path: release-assets
+      - name: Create release and upload installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+              --title "CoWiki Desktop $GITHUB_REF_NAME" \
+              --notes "The Windows installer is unsigned; SmartScreen may require explicit approval."
+          gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber

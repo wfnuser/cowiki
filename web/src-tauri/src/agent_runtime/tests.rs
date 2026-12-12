@@ -57,16 +57,9 @@ impl ProviderLauncher for FakeLauncher {
 }
 
 fn node() -> PathBuf {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .chain([
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ])
-        .map(|directory| directory.join("node"))
-        .find(|candidate| candidate.is_file())
-        .expect("these tests need Node.js on PATH")
+    // The same resolution production uses, so `node.exe` on Windows and the
+    // login-shell lookup on POSIX are both exercised here.
+    crate::terminal::resolve_named_executable("node").expect("these tests need Node.js on PATH")
 }
 
 struct Harness {

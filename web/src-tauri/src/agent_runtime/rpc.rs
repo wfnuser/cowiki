@@ -12,11 +12,108 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
+/// Windows keeps an Agent and everything it starts in one Job Object, so a
+/// shutdown can end the whole tree and closing CoWiki cannot leave Agent
+/// grandchildren behind. `taskkill /T /F` stays as a fallback for processes
+/// that escaped the job before it was assigned.
+#[cfg(windows)]
+struct JobObject(HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobObject {}
+
+#[cfg(windows)]
+unsafe impl Sync for JobObject {}
+
+#[cfg(windows)]
+impl JobObject {
+    fn create(label: &str) -> Result<Self, String> {
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(format!(
+                "could not create the process job for {label}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let job = Self(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of_mut!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(format!(
+                "could not configure the process job for {label}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(job)
+    }
+
+    fn assign(&self, child: &Child, label: &str) -> Result<(), String> {
+        let assigned = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+        if assigned == 0 {
+            return Err(format!(
+                "could not add {label} to its process job: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_members(&self) -> bool {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(info).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        queried != 0 && info.ActiveProcesses > 0
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        // KILL_ON_JOB_CLOSE also ends anything still running in the job.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
 
 /// Longest accepted JSON line; longer lines are dropped with a diagnostic.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -137,6 +234,8 @@ pub struct RpcProcess {
     shared: Arc<Shared>,
     next_id: AtomicU64,
     pid: u32,
+    #[cfg(windows)]
+    job: JobObject,
     framing: Framing,
     label: String,
 }
@@ -152,7 +251,7 @@ impl RpcProcess {
         on_incoming: IncomingHandler,
         on_exit: ExitHandler,
     ) -> Result<Arc<Self>, String> {
-        let mut command = Command::new(&spec.program);
+        let mut command = crate::quiet_command::quiet(&spec.program);
         command
             .args(&spec.args)
             .current_dir(&spec.cwd)
@@ -169,6 +268,18 @@ impl RpcProcess {
         let mut child = command
             .spawn()
             .map_err(|error| format!("could not start {label}: {error}"))?;
+        // Every Agent and everything it starts belongs to one Job Object.
+        #[cfg(windows)]
+        let job = match JobObject::create(label)
+            .and_then(|job| job.assign(&child, label).map(|()| job))
+        {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child
@@ -199,12 +310,14 @@ impl RpcProcess {
             shared,
             next_id: AtomicU64::new(1),
             pid,
+            #[cfg(windows)]
+            job,
             framing,
             label: label.to_string(),
         }))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -332,6 +445,41 @@ impl RpcProcess {
         }
     }
 
+    /// Ends the process group CoWiki created for this Agent. Windows keeps the
+    /// tree in a Job Object and keeps `taskkill /T /F` as a fallback for
+    /// processes that escaped the job before it was assigned.
+    fn stop_group(&self, signal: Signal) {
+        #[cfg(windows)]
+        {
+            let _ = signal;
+            self.job.terminate();
+            // The job already ended everything it holds. Taskkill only runs
+            // for processes outside it, and must stay silent: a console
+            // window or a "process not found" line would surface in the UI.
+            if self.job.has_members() {
+                let _ = crate::quiet_command::quiet("taskkill")
+                    .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        #[cfg(unix)]
+        signal_group(self.pid, signal);
+    }
+
+    fn has_group_members(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.has_members()
+        }
+        #[cfg(unix)]
+        {
+            group_has_members(self.pid)
+        }
+    }
+
     /// Ends the process group: close stdin, SIGTERM, then SIGKILL after
     /// `grace`. Returns Ok only once the leader exited and no process is left
     /// in its group.
@@ -339,17 +487,17 @@ impl RpcProcess {
         if let Ok(mut stdin) = self.shared.stdin.lock() {
             stdin.take();
         }
-        signal_group(self.pid, Signal::Term);
+        self.stop_group(Signal::Term);
         if !self.wait_exit(grace) {
-            signal_group(self.pid, Signal::Kill);
+            self.stop_group(Signal::Kill);
             if !self.wait_exit(Duration::from_secs(3)) {
                 return Err(format!("{} did not exit after it was stopped", self.label));
             }
         }
         // The leader is gone; commands it started in its group may not be.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while group_has_members(self.pid) {
-            signal_group(self.pid, Signal::Kill);
+        while self.has_group_members() {
+            self.stop_group(Signal::Kill);
             if Instant::now() > deadline {
                 return Err(format!(
                     "commands started by {} are still running",
@@ -384,7 +532,7 @@ impl RpcProcess {
 impl Drop for RpcProcess {
     fn drop(&mut self) {
         if self.is_alive() {
-            signal_group(self.pid, Signal::Kill);
+            self.stop_group(Signal::Kill);
         }
     }
 }
@@ -408,13 +556,6 @@ fn signal_group(pid: u32, signal: Signal) {
     }
 }
 
-#[cfg(not(unix))]
-fn signal_group(pid: u32, _signal: Signal) {
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .status();
-}
-
 #[cfg(unix)]
 fn group_has_members(pid: u32) -> bool {
     let result = unsafe { libc::kill(-(pid as i32), 0) };
@@ -422,11 +563,6 @@ fn group_has_members(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn group_has_members(_pid: u32) -> bool {
-    false
 }
 
 fn read_stderr(mut stderr: impl Read, shared: Arc<Shared>) {
@@ -721,6 +857,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     fn shell(script: &str) -> LaunchSpec {
         LaunchSpec {
             program: PathBuf::from("/bin/sh"),
@@ -816,6 +953,36 @@ mod tests {
         );
         outsider.kill().unwrap();
         outsider.wait().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_ends_agent_grandchildren_through_the_job_object() {
+        // `cmd /C ping` gives the Agent a real grandchild process.
+        let spec = LaunchSpec {
+            program: PathBuf::from("cmd.exe"),
+            args: vec!["/C".into(), "ping -n 120 127.0.0.1".into()],
+            cwd: std::env::temp_dir(),
+            env: std::env::vars().collect(),
+        };
+        let process = RpcProcess::spawn(
+            "job-test",
+            &spec,
+            Framing::JsonRpc2,
+            Arc::new(|_| {}),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            process.has_group_members(),
+            "the Agent and its ping child must share the job"
+        );
+        process.shutdown(Duration::from_secs(5)).unwrap();
+        assert!(
+            !process.has_group_members(),
+            "no process may survive a shutdown"
+        );
     }
 
     #[cfg(unix)]

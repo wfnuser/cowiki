@@ -714,7 +714,9 @@ version = "0.1.0"
 dependencies = [
  "calamine",
  "cowiki-knowledge",
+ "dirs",
  "docx-rs",
+ "dunce",
  "git2",
  "htmlmd-core",
  "libc",
@@ -739,6 +741,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip 8.6.0",
 ]
 

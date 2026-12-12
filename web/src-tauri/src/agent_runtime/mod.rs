@@ -60,7 +60,14 @@ impl ProviderLauncher for LocalLauncher {
     ) -> Result<Opened, OpenError> {
         let executable = native_executable(config.agent)
             .ok_or_else(|| OpenError::Failed(not_installed_message(config.agent)))?;
-        config.launch.program = executable;
+        // Resolve npm shims to `node.exe <entry>` first: passing a `.cmd` to
+        // Command would make Rust wrap it in cmd.exe, which re-parses prompts
+        // and MCP JSON and opens a console window.
+        let (program, mut arguments) =
+            crate::terminal::resolve_native_launch(&executable).map_err(OpenError::Failed)?;
+        arguments.append(&mut config.launch.args);
+        config.launch.program = program;
+        config.launch.args = arguments;
         config.launch.env = environment::agent_environment();
         open_with_protocol(config, resume, sink)
     }

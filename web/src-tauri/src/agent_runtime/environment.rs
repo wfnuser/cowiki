@@ -4,12 +4,19 @@
 //! integration ran agents through the user's login shell. Native sessions
 //! keep that behaviour without a shell between CoWiki and the CLI: the login
 //! shell's environment is captured once and then passed to a fixed argv.
+//!
+//! Windows has no login shell to probe: the app inherits the environment of
+//! the process that started it and `augment_path` appends the usual install
+//! folders (including `%APPDATA%\npm`), so Agents installed for the user are
+//! still found.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(not(windows))]
 use std::time::Duration;
 
+#[cfg(any(not(windows), test))]
 const MARKER: &str = "__COWIKI_AGENT_ENV__";
 
 static LOGIN_ENVIRONMENT: OnceLock<Vec<(String, String)>> = OnceLock::new();
@@ -50,6 +57,7 @@ fn capture_login_environment() -> Option<BTreeMap<String, String>> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn parse_environment(stdout: &[u8]) -> Option<BTreeMap<String, String>> {
     let marker = format!("\0{MARKER}\0");
     let text = String::from_utf8_lossy(stdout);
