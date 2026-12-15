@@ -1,5 +1,6 @@
 import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { useI18n } from '@/lib/I18nContext';
+import { modifierKey } from '@/lib/platform';
 
 interface HistoryButtonsProps {
   canGoBack: boolean;
@@ -8,16 +9,10 @@ interface HistoryButtonsProps {
   onForward: () => void;
 }
 
-function historyModifier(): '⌘' | 'Ctrl+' {
-  if (typeof navigator === 'undefined') return '⌘';
-  const platform = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`;
-  return /Mac|iPhone|iPad|iPod/i.test(platform) ? '⌘' : 'Ctrl+';
-}
-
 /** Back and forward at the top bar's left, as in Notion; faint while there is nowhere to go. */
 export function HistoryButtons({ canGoBack, canGoForward, onBack, onForward }: HistoryButtonsProps) {
   const { t } = useI18n();
-  const mod = historyModifier();
+  const mod = modifierKey();
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, marginRight: 6, flexShrink: 0 }}>
       <HistoryButton label={t('Back')} shortcut={`${mod}[`} disabled={!canGoBack} onClick={onBack}>

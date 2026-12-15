@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import { SUPPORTED_AGENTS } from '@/lib/agents';
+import { isMacLike } from '@/lib/platform';
 import { createLocalAgentChange } from '@/api';
 import { APP_HEADER_HEIGHT, fonts, terminalTheme } from '@/lib/design';
 
@@ -435,9 +436,12 @@ function readinessFeedback(agent: AgentKind, readiness: AgentReadiness): LaunchF
     .filter((value, index, values): value is string => Boolean(value) && values.indexOf(value) === index)
     .join('\n');
   if (readiness.status === 'notInstalled') {
+    const installHint = isMacLike()
+      ? 'make it available in your login shell'
+      : 'add its folder to your PATH';
     return {
       title: `${name} isn’t available`,
-      description: `Install ${name}, make it available in your login shell, then check again.`,
+      description: `Install ${name}, ${installHint}, then check again.`,
       details: details || undefined,
     };
   }
