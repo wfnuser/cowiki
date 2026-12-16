@@ -10,8 +10,20 @@
 //! backed by CoWiki's content-addressed SQLite embedding cache.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_LOCAL_EMBEDDING_DIM: usize = 128;
+
+/// When set, [`default_embedder`] ignores all remote embedding settings.
+/// Benchmarks set this so fixture creation and measurements never depend on
+/// the network (or on `COWIKI_EMBEDDING_*` left in the caller's environment).
+static FORCE_LOCAL_EMBEDDER: AtomicBool = AtomicBool::new(false);
+
+/// Force [`default_embedder`] to the zero-key local projection embedder for the
+/// rest of this process. Used by the desktop benchmark harness.
+pub fn force_local_embedder() {
+    FORCE_LOCAL_EMBEDDER.store(true, Ordering::SeqCst);
+}
 pub const LOCAL_EMBEDDING_MODEL: &str = "local-hash-proj-v1";
 
 pub trait EmbeddingProvider: Send + Sync {
@@ -303,8 +315,10 @@ impl EmbeddingProvider for OpenAiCompatibleEmbedder {
 /// are present, otherwise falls back to the zero-key local projection embedder.
 pub fn default_embedder() -> Box<dyn EmbeddingProvider> {
     #[cfg(feature = "remote-embeddings")]
-    if let Some(remote) = OpenAiCompatibleEmbedder::from_env() {
-        return Box::new(remote);
+    if !FORCE_LOCAL_EMBEDDER.load(Ordering::SeqCst) {
+        if let Some(remote) = OpenAiCompatibleEmbedder::from_env() {
+            return Box::new(remote);
+        }
     }
     Box::new(LocalHashProjectionEmbedder::default())
 }
