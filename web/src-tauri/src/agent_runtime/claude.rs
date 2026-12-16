@@ -237,6 +237,33 @@ pub fn open(
     }
 }
 
+/// Strips the Space root from a path an Agent reported.
+///
+/// Windows canonical paths carry the verbatim `\\?\` prefix while a child
+/// reports `process.cwd()` without it, and Windows compares paths without
+/// case. A raw `Path::strip_prefix` therefore misses inside-Space paths and
+/// the UI would show an absolute path.
+fn strip_space_root(path: &Path, root: &Path) -> Option<String> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.display().to_string());
+    }
+    #[cfg(windows)]
+    {
+        let path_text = dunce::simplified(path).to_string_lossy().into_owned();
+        let root_text = dunce::simplified(root).to_string_lossy().into_owned();
+        // Compare on a character boundary: the byte offset that ends the root
+        // can fall inside a multibyte character of another path (for example
+        // root `C:\notes` and path `C:\文档\笔记.md`), and slicing there panics.
+        if let Some((prefix, remainder)) = path_text.split_at_checked(root_text.len()) {
+            let matches_root = prefix == root_text || prefix.eq_ignore_ascii_case(&root_text);
+            if matches_root && remainder.starts_with(['\\', '/']) {
+                return Some(remainder[1..].replace('\\', "/"));
+            }
+        }
+    }
+    None
+}
+
 fn sanitize(text: &str, limit: usize) -> String {
     keep_head(strip_terminal_control_sequences(text).trim(), limit).0
 }
@@ -333,8 +360,7 @@ impl ClaudeProvider {
         candidates
             .iter()
             .flatten()
-            .find_map(|root| Path::new(path).strip_prefix(root).ok())
-            .map(|relative| relative.display().to_string())
+            .find_map(|root| strip_space_root(Path::new(path), root))
             .filter(|relative| !relative.is_empty())
             .unwrap_or_else(|| path.to_string())
     }
@@ -1069,5 +1095,43 @@ impl Provider for ClaudeProvider {
             .request("set_model", json!({"model": model}), INTERRUPT_TIMEOUT)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_space_root;
+    use std::path::Path;
+
+    #[test]
+    fn stripping_a_space_root_never_slices_inside_a_multibyte_character() {
+        #[cfg(windows)]
+        {
+            // Root shorter than the path in bytes, but the byte offset ends
+            // inside `档`: this used to panic when the root did not match.
+            assert_eq!(
+                strip_space_root(Path::new(r"C:\文档\笔记.md"), Path::new(r"C:\notes")),
+                None
+            );
+            assert_eq!(
+                strip_space_root(Path::new(r"C:\Notes\Sub\page.md"), Path::new(r"c:\notes")),
+                Some("Sub/page.md".to_string())
+            );
+            assert_eq!(
+                strip_space_root(Path::new(r"C:\笔记\文档.md"), Path::new(r"C:\文")),
+                None
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                strip_space_root(Path::new("/notes/a.md"), Path::new("/notes")),
+                Some("a.md".to_string())
+            );
+            assert_eq!(
+                strip_space_root(Path::new("/notes2/a.md"), Path::new("/notes")),
+                None
+            );
+        }
     }
 }

@@ -784,7 +784,9 @@ mod tests {
         let root = dir.path();
         let large = vec![0u8; LARGE_FILE_BYTES as usize];
         std::fs::create_dir_all(root.join("Papers")).unwrap();
-        std::fs::write(root.join("Papers/a [draft] #1*.pdf"), &large).unwrap();
+        // `[`, `]` and `#` need escaping but are legal on every host; `*` is
+        // not a valid Windows filename character, so the fixture avoids it.
+        std::fs::write(root.join("Papers/a [draft] #1.pdf"), &large).unwrap();
         std::fs::write(root.join("big note.md"), &large).unwrap();
         std::fs::write(root.join("small.png"), b"png").unwrap();
         std::fs::write(root.join(".gitignore"), "workspace.json\n").unwrap();
@@ -792,7 +794,7 @@ mod tests {
         assert_eq!(exclude_large_files_from_git(root).unwrap(), 1);
         let first = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert!(first.starts_with("workspace.json\n"));
-        assert!(first.contains(r"/Papers/a \[draft\] \#1\*.pdf"));
+        assert!(first.contains(r"/Papers/a \[draft\] \#1.pdf"));
         // Running again replaces the block instead of adding another one.
         assert_eq!(exclude_large_files_from_git(root).unwrap(), 1);
         assert_eq!(
@@ -801,12 +803,12 @@ mod tests {
         );
 
         let repo = git2::Repository::init(root).unwrap();
-        assert!(repo.is_path_ignored("Papers/a [draft] #1*.pdf").unwrap());
+        assert!(repo.is_path_ignored("Papers/a [draft] #1.pdf").unwrap());
         assert!(!repo.is_path_ignored("big note.md").unwrap());
         assert!(!repo.is_path_ignored("small.png").unwrap());
 
         // Once the large file is gone, the block is removed.
-        std::fs::remove_file(root.join("Papers/a [draft] #1*.pdf")).unwrap();
+        std::fs::remove_file(root.join("Papers/a [draft] #1.pdf")).unwrap();
         assert_eq!(exclude_large_files_from_git(root).unwrap(), 0);
         assert_eq!(
             std::fs::read_to_string(root.join(".gitignore")).unwrap(),

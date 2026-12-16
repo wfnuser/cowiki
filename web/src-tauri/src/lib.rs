@@ -8,6 +8,8 @@ mod local_engine;
 mod mcp;
 mod obsidian;
 mod personal;
+mod platform;
+mod quiet_command;
 mod terminal;
 mod web_source;
 
@@ -20,7 +22,7 @@ use local_engine::{
     SpaceHistory, SubmitResult,
 };
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tauri::{Manager, State};
@@ -796,19 +798,13 @@ pub fn run() {
             // Keep the small, rebuildable index beside the previous local
             // metadata so repositories opened by older CoWiki builds can be
             // recovered automatically on upgrade.
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| app.path().app_data_dir().unwrap_or_default());
-            // COWIKI_HOME lets a second profile (tests, demos) keep its own
-            // Space registry instead of sharing ~/cowiki.
-            let cowiki_home = std::env::var_os("COWIKI_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("cowiki"));
-            let engine = LocalEngine::open(&cowiki_home.join(".cowiki"))
+            let metadata_dir = platform::metadata_dir()
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            let cowiki_home = metadata_dir.parent().expect("metadata has a parent");
+            let engine = LocalEngine::open(&metadata_dir)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             engine
-                .import_legacy_spaces(&cowiki_home)
+                .import_legacy_spaces(cowiki_home)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             // Terminals and native sessions share one Change start/close gate.
             let gate = agent_execution_gate::AgentExecutionGate::default();
@@ -883,6 +879,121 @@ pub fn run_mcp_if_requested() -> Result<bool, String> {
     mcp::run_from_process_args()
 }
 
+/// Reads the request line of the OAuth callback.
+///
+/// A non-blocking listener hands the same mode to the socket it accepts on
+/// Windows, and a browser connects slightly before it sends the request: the
+/// first read would fail with WSAEWOULDBLOCK (os error 10035). The callback
+/// socket is therefore switched to blocking, with a short timeout.
+fn read_callback_target(stream: &mut TcpStream) -> Result<String, String> {
+    stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(10))))
+        .map_err(|error| error.to_string())?;
+    let mut buffer = [0_u8; 8192];
+    let read = stream
+        .read(&mut buffer)
+        .map_err(|error| error.to_string())?;
+    let request = String::from_utf8_lossy(&buffer[..read]);
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| "invalid OAuth callback".to_string())?;
+    Ok(target.to_string())
+}
+
+/// The page the browser lands on after GitHub hands the callback back.
+///
+/// It is a single self-contained HTML document: no assets are requested, it
+/// matches the desktop app's dark palette, and it picks English or Chinese
+/// from `navigator.language` so the person knows they can close the tab.
+fn oauth_result_page(success: bool) -> String {
+    let (title, title_zh, body, body_zh, mark, tone) = if success {
+        (
+            "You're signed in",
+            "已登录",
+            "CoWiki Cloud is connected. You can close this tab and return to the CoWiki window.",
+            "CoWiki Cloud 已连接，可以关闭本页回到 CoWiki 窗口。",
+            "✓",
+            "#e2590b",
+        )
+    } else {
+        (
+            "Sign-in didn't finish",
+            "登录未完成",
+            "Close this tab and try again from CoWiki.",
+            "请关闭本页，回到 CoWiki 重试。",
+            "!",
+            "#b4451f",
+        )
+    };
+    OAUTH_RESULT_PAGE
+        .replace("__TITLE__", title)
+        .replace("__TITLE_ZH__", title_zh)
+        .replace("__BODY__", body)
+        .replace("__BODY_ZH__", body_zh)
+        .replace("__MARK__", mark)
+        .replace("__TONE__", tone)
+}
+
+fn oauth_result_response(success: bool) -> Vec<u8> {
+    let page = oauth_result_page(success);
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        page.len(),
+        page
+    )
+    .into_bytes()
+}
+
+const OAUTH_RESULT_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CoWiki sign-in</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #141413; color: #f5f2ec;
+    font: 16px/1.55 -apple-system, "Segoe UI", "Helvetica Neue", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { width: 100%; max-width: 420px; padding: 40px 32px; text-align: center; }
+  .mark {
+    width: 56px; height: 56px; margin: 0 auto 22px; border-radius: 16px;
+    display: grid; place-items: center; background: __TONE__; color: #fff;
+    font: 700 26px/1 system-ui, sans-serif;
+    box-shadow: 0 8px 24px color-mix(in srgb, __TONE__ 32%, transparent);
+  }
+  h1 { margin: 0 0 10px; font-size: 21px; font-weight: 650; letter-spacing: -0.01em; }
+  p { margin: 0; color: #a8a29a; font-size: 15px; }
+  .brand {
+    margin-top: 32px; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.14em; text-transform: uppercase; color: #6f6a62;
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark" aria-hidden="true">__MARK__</div>
+  <h1 id="title">__TITLE__</h1>
+  <p id="body">__BODY__</p>
+  <div class="brand">CoWiki</div>
+</main>
+<script>
+  if (/^zh/i.test(navigator.language || '')) {
+    document.getElementById('title').textContent = '__TITLE_ZH__';
+    document.getElementById('body').textContent = '__BODY_ZH__';
+  }
+</script>
+</body>
+</html>
+"#;
+
 fn run_loopback_oauth(auth_base_url: String) -> Result<DesktopOAuthCredential, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|error| format!("failed to start local OAuth callback: {error}"))?;
@@ -908,16 +1019,14 @@ fn run_loopback_oauth(auth_base_url: String) -> Result<DesktopOAuthCredential, S
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let mut buffer = [0_u8; 8192];
-                let read = stream
-                    .read(&mut buffer)
-                    .map_err(|error| error.to_string())?;
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let target = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .ok_or_else(|| "invalid OAuth callback".to_string())?;
+                let target = read_callback_target(&mut stream)?;
+                if !target.starts_with("/auth/callback") {
+                    // A browser may also fetch /favicon.ico; keep waiting for the callback.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 let callback_url = url::Url::parse(&format!("http://127.0.0.1{target}"))
                     .map_err(|error| error.to_string())?;
                 let parameters = callback_url
@@ -935,14 +1044,19 @@ fn run_loopback_oauth(auth_base_url: String) -> Result<DesktopOAuthCredential, S
                         user_id: user_id.clone(),
                     }
                 } else {
-                    let code = parameters
-                        .get("code")
-                        .ok_or("missing desktop exchange code")?;
-                    exchange_desktop_oauth_code(&auth_base_url, code)?
+                    let Some(code) = parameters.get("code") else {
+                        let _ = stream.write_all(&oauth_result_response(false));
+                        return Err("Cloud sign-in returned no exchange code".to_string());
+                    };
+                    match exchange_desktop_oauth_code(&auth_base_url, code) {
+                        Ok(credential) => credential,
+                        Err(error) => {
+                            let _ = stream.write_all(&oauth_result_response(false));
+                            return Err(error);
+                        }
+                    }
                 };
-                let body = "CoWiki Cloud sign-in complete. You can return to the desktop app.";
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&oauth_result_response(true));
                 return Ok(credential);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -983,13 +1097,10 @@ fn exchange_desktop_oauth_code(
         .map_err(|error| format!("Cloud sign-in response was invalid: {error}"))
 }
 
+#[cfg(not(windows))]
 fn open_system_browser(url: &str) -> Result<(), String> {
     let status = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).status()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .status()
     } else {
         std::process::Command::new("xdg-open").arg(url).status()
     }
@@ -998,6 +1109,37 @@ fn open_system_browser(url: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("browser opener exited with {status}"))
+    }
+}
+
+#[cfg(windows)]
+fn open_system_browser(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    // ShellExecute opens the complete URL with the registered browser, including
+    // OAuth query parameters and percent escapes, without shell interpretation.
+    let url: Vec<u16> = validate_external_url(url)?
+        .as_str()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // Both strings are NUL-terminated and stay alive for this synchronous call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows could not open the browser (code {result})"
+        ))
     }
 }
 
@@ -1019,5 +1161,49 @@ mod tests {
         assert!(validate_external_url("http://localhost:8787/cloud").is_ok());
         assert!(validate_external_url("file:///tmp/private").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn oauth_result_pages_are_self_contained() {
+        let success = oauth_result_page(true);
+        assert!(success.starts_with("<!doctype html>"));
+        assert!(success.contains("You're signed in"));
+        assert!(success.contains("已登录"));
+        assert!(success.contains("CoWiki Cloud is connected"));
+        assert!(!success.contains("__"), "every placeholder is filled");
+
+        let failure = oauth_result_page(false);
+        assert!(failure.contains("Sign-in didn't finish"));
+        assert!(failure.contains("登录未完成"));
+        assert!(!failure.contains("__"));
+    }
+
+    #[test]
+    fn loopback_callback_waits_for_a_request_after_the_browser_connects() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            // A browser connects first and writes the request a moment later.
+            std::thread::sleep(Duration::from_millis(100));
+            stream
+                .write_all(b"GET /auth/callback?code=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let target = loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => break read_callback_target(&mut stream).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the callback never connected");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        assert_eq!(target, "/auth/callback?code=abc");
+        client.join().unwrap();
     }
 }

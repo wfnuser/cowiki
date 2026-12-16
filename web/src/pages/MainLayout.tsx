@@ -2837,10 +2837,16 @@ function findDiffForPath(diffs: FileDiff[], path: string): FileDiff | undefined 
 }
 
 function isMissingLocalPageError(error: unknown): boolean {
-  const message = String(error).toLowerCase();
-  return message.includes('no such file or directory')
-    || message.includes('not found')
-    || message.includes('cannot find the file');
+  // The engine reports `cowiki:not_found`; exact legacy messages stay for older
+  // IPC paths. Do not treat arbitrary "(os error 2/3)" suffixes as absence:
+  // `os error 3` is ESRCH on POSIX and a wrapped error may hide another cause.
+  const text = String(error).trim();
+  return text === 'cowiki:not_found'
+    || text === 'No such file or directory (os error 2)'
+    || text === 'The system cannot find the file specified. (os error 2)'
+    || text === 'The system cannot find the path specified. (os error 3)'
+    || text === '系统找不到指定的文件。(os error 2)'
+    || text === '系统找不到指定的路径。(os error 3)';
 }
 
 // ── Discover View ──
