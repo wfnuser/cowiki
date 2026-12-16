@@ -1,3 +1,4 @@
+import { PenLine } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -306,7 +307,7 @@ export function JournalDay({
     <section className={today ? 'journal-day is-today' : 'journal-day'} aria-label={label} data-journal-day={entry.key}>
       <h2 className="journal-day-title">
         {body === null ? title : (
-          <button type="button" onClick={() => onOpenPage(entry.path)} title="Open as a page">{title}</button>
+          <button type="button" onClick={() => onOpenPage(entry.path)} title={t('Open as a page')}>{title}</button>
         )}
       </h2>
 
@@ -364,10 +365,17 @@ export function JournalDay({
               </div>
             </ObsidianReaderContext.Provider>
           ) : (
-            // Like Logseq: an empty day is one bullet, ready for text.
-            <div className="journal-day-empty" role="button" tabIndex={0} aria-label={t('Write in this day')}
+            // An empty day invites writing: a dashed composer line with a
+            // pencil, so it is obvious where today's entry starts.
+            <button
+              type="button"
+              className="journal-day-empty"
+              aria-label={t('Write in this day')}
               onClick={(event) => { event.stopPropagation(); void startEdit(null); }}
-              onKeyDown={(event) => { if (event.key === 'Enter') void startEdit(null); }} />
+            >
+              <PenLine className="journal-day-empty-icon" aria-hidden />
+              <span>{today ? t('Write today’s journal') : t('Write in this day')}</span>
+            </button>
           )}
         </div>
       )}

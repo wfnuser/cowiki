@@ -10,6 +10,7 @@ import {
   type VaultScan,
 } from '../src/lib/obsidian-import.ts';
 import { parseSpaceFeatures } from '../src/lib/space-features.ts';
+import { translate } from '../src/lib/i18n.ts';
 
 function scan(overrides: Partial<VaultScan> = {}): VaultScan {
   return {
@@ -95,6 +96,24 @@ test('warnings explain risky content', () => {
   }));
   assert.equal(risky.filter((warning) => warning.level === 'warning').length, 3);
   assert.ok(risky.some((warning) => warning.text.includes('Dataview')));
+});
+
+test('warnings follow the interface language', () => {
+  const risky = importWarnings(
+    scan({
+      nonUtf8Files: ['legacy.md'],
+      largeFiles: 2,
+      largeFileBytes: 10 * 1024 * 1024,
+      topLevelSourcesFolder: true,
+      reservedNames: ['x/index.md'],
+    }),
+    (key, vars) => translate('zh-CN', key, vars),
+  );
+  const texts = risky.map((warning) => warning.text);
+  assert.ok(texts.some((text) => text.includes('不是 UTF-8')));
+  assert.ok(texts.some((text) => text.includes('5 MB 及以上')));
+  assert.ok(texts.some((text) => text.includes('顶层 "sources"')));
+  assert.ok(texts.some((text) => text.includes('index.md 或 log.md')));
 });
 
 test('the report summarises counts, journal and problems', () => {

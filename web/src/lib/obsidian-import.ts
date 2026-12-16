@@ -10,6 +10,7 @@ import {
   type JournalConfig,
 } from './journal.ts';
 import { DEFAULT_SPACE_FEATURES, withSpaceFeatures, type SpaceFeatures } from './space-features.ts';
+import type { TranslationKey } from './i18n.ts';
 
 /** The fields of the desktop vault scan this module relies on. */
 export interface VaultScan {
@@ -148,41 +149,52 @@ export interface ImportWarning {
   text: string;
 }
 
+/** A translator like `useI18n().t`; the report and tests get English text. */
+type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
+const englishTranslate: Translate = (key, vars) => (
+  vars
+    ? key.replace(/\{(\w+)\}/g, (match, name: string) => (
+      Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match
+    ))
+    : key
+);
+
 /** Things worth knowing before importing, shown in the dialog and the report. */
-export function importWarnings(scan: VaultScan): ImportWarning[] {
+export function importWarnings(scan: VaultScan, t: Translate = englishTranslate): ImportWarning[] {
   const warnings: ImportWarning[] = [];
   if (scan.unresolvedLinks > 0) {
-    warnings.push({ level: 'info', text: `${scan.unresolvedLinks} links point to notes or files that do not exist in the vault (they were already unresolved in Obsidian).` });
+    warnings.push({ level: 'info', text: t('{count} links point to notes or files that do not exist in the vault (they were already unresolved in Obsidian).', { count: scan.unresolvedLinks }) });
   }
   if (scan.duplicateNameCount > 0) {
-    warnings.push({ level: 'info', text: `${scan.duplicateNameCount} note names are used in more than one folder; [[Name]] resolves to the note in the same folder, then the shortest path, as in Obsidian.` });
+    warnings.push({ level: 'info', text: t('{count} note names are used in more than one folder; [[Name]] resolves to the note in the same folder, then the shortest path, as in Obsidian.', { count: scan.duplicateNameCount }) });
   }
   if (scan.invalidFrontmatter.length > 0) {
-    warnings.push({ level: 'warning', text: `${scan.invalidFrontmatter.length} notes have frontmatter that is not valid YAML; CoWiki adds a new properties block above it instead of reading it.` });
+    warnings.push({ level: 'warning', text: t('{count} notes have frontmatter that is not valid YAML; CoWiki adds a new properties block above it instead of reading it.', { count: scan.invalidFrontmatter.length }) });
   }
   if (scan.reservedNames.length > 0) {
-    warnings.push({ level: 'warning', text: `${scan.reservedNames.length} notes are named index.md or log.md, which CoWiki uses for folder listings and change logs; their content is kept but may gain a generated listing (log.md is archived under .cowiki/legacy).` });
+    warnings.push({ level: 'warning', text: t('{count} notes are named index.md or log.md, which CoWiki uses for folder listings and change logs; their content is kept but may gain a generated listing (log.md is archived under .cowiki/legacy).', { count: scan.reservedNames.length }) });
   }
   if (scan.topLevelSourcesFolder) {
-    warnings.push({ level: 'warning', text: 'A top-level "sources" folder is treated as CoWiki raw sources and moved under .cowiki/sources in the imported copy.' });
+    warnings.push({ level: 'warning', text: t('A top-level "sources" folder is treated as CoWiki raw sources and moved under .cowiki/sources in the imported copy.') });
   }
   if (scan.dataviewBlocks + scan.tasksQueryBlocks > 0) {
-    warnings.push({ level: 'info', text: `${scan.dataviewBlocks} Dataview and ${scan.tasksQueryBlocks} Tasks query blocks are shown as code; use the Tasks view for task lists.` });
+    warnings.push({ level: 'info', text: t('{dataview} Dataview and {tasks} Tasks query blocks are shown as code; use the Tasks view for task lists.', { dataview: scan.dataviewBlocks, tasks: scan.tasksQueryBlocks }) });
   }
   if (scan.templaterFiles.length > 0) {
-    warnings.push({ level: 'info', text: `${scan.templaterFiles.length}+ notes contain Templater code (<% %>), which is kept as text and not executed.` });
+    warnings.push({ level: 'info', text: t('{count}+ notes contain Templater code (<% %>), which is kept as text and not executed.', { count: scan.templaterFiles.length }) });
   }
   if (scan.canvasFiles + scan.excalidrawFiles > 0) {
-    warnings.push({ level: 'info', text: `${scan.canvasFiles} Canvas and ${scan.excalidrawFiles} Excalidraw files are copied but not rendered yet.` });
+    warnings.push({ level: 'info', text: t('{canvas} Canvas and {excalidraw} Excalidraw files are copied but not rendered yet.', { canvas: scan.canvasFiles, excalidraw: scan.excalidrawFiles }) });
   }
   if (scan.nonUtf8Files.length > 0) {
-    warnings.push({ level: 'warning', text: `${scan.nonUtf8Files.length} notes are not UTF-8; their original bytes are preserved under .cowiki/legacy.` });
+    warnings.push({ level: 'warning', text: t('{count} notes are not UTF-8; their original bytes are preserved under .cowiki/legacy.', { count: scan.nonUtf8Files.length }) });
   }
   if (scan.symlinksSkipped > 0) {
-    warnings.push({ level: 'warning', text: `${scan.symlinksSkipped} symbolic links are skipped for safety.` });
+    warnings.push({ level: 'warning', text: t('{count} symbolic links are skipped for safety.', { count: scan.symlinksSkipped }) });
   }
   if (scan.largeFiles > 0) {
-    warnings.push({ level: 'info', text: `${scan.largeFiles} files of 5 MB or more (${formatBytes(scan.largeFileBytes)}, such as PDFs or recordings) are copied and open normally, but are left out of version history to keep the Space small.` });
+    warnings.push({ level: 'info', text: t('{count} files of 5 MB or more ({size}, such as PDFs or recordings) are copied and open normally, but are left out of version history to keep the Space small.', { count: scan.largeFiles, size: formatBytes(scan.largeFileBytes) }) });
   }
   return warnings;
 }

@@ -17,6 +17,8 @@ import remarkGfm from 'remark-gfm';
 
 import { openExternalUrl } from '@/external-links';
 import { fonts } from '@/lib/design';
+import { useI18n } from '@/lib/I18nContext';
+import type { TranslationKey } from '@/lib/i18n';
 import {
   transcriptBlocks,
   workSummary,
@@ -38,6 +40,13 @@ const toolIcons: Record<ToolKind, ComponentType<{ className?: string }>> = {
 
 // Agent text is untrusted: raw HTML is dropped and links open in the
 // system browser (http/https only), never inside CoWiki.
+function ImageFallback({ alt }: { alt?: string }) {
+  const { t } = useI18n();
+  return <span className="text-text-tertiary">[{alt || t('image')}]</span>;
+}
+
+// Keep the component map at module scope: a fresh map per render would remount
+// every code block and link, resetting scroll offsets and focus on each update.
 const markdownComponents: Components = {
   a: ({ href, children }) => (
     <a
@@ -51,7 +60,7 @@ const markdownComponents: Components = {
       {children}
     </a>
   ),
-  img: ({ alt }) => <span className="text-text-tertiary">[{alt || 'image'}]</span>,
+  img: ImageFallback,
   pre: ({ children }) => (
     <pre
       className="my-2 overflow-x-auto rounded-lg bg-bg-secondary px-3 py-2 text-meta leading-relaxed [&_code]:bg-transparent [&_code]:p-0"
@@ -93,7 +102,7 @@ function ToolStatusIcon({ status }: { status: AgentToolItem['status'] }) {
   }
 }
 
-const statusText: Record<AgentToolItem['status'], string> = {
+const statusKey: Record<AgentToolItem['status'], TranslationKey> = {
   running: 'running',
   completed: 'done',
   failed: 'failed',
@@ -104,6 +113,7 @@ const statusText: Record<AgentToolItem['status'], string> = {
 const rowClass = 'flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-meta text-text-tertiary transition-colors hover:bg-bg-hover hover:text-text-secondary disabled:cursor-default disabled:hover:bg-transparent';
 
 function ToolStep({ item }: { item: AgentToolItem }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const Icon = toolIcons[item.toolKind] ?? Wrench;
   const hasOutput = item.output.trim().length > 0;
@@ -122,13 +132,13 @@ function ToolStep({ item }: { item: AgentToolItem }) {
           {item.name}
         </span>
         <ToolStatusIcon status={item.status} />
-        <span className="sr-only">{statusText[item.status]}</span>
+        <span className="sr-only">{t(statusKey[item.status])}</span>
         {hasOutput && <ChevronRight className={cn('size-3 shrink-0 text-text-faint transition-transform', open && 'rotate-90')} aria-hidden />}
       </button>
       {open && hasOutput && (
         <div className="mb-1 ml-[26px] mt-0.5 overflow-hidden rounded-md bg-bg-secondary">
           {item.truncated && (
-            <p className="px-2.5 pt-1.5 text-caption text-text-tertiary">Earlier output was truncated.</p>
+            <p className="px-2.5 pt-1.5 text-caption text-text-tertiary">{t('Earlier output was truncated.')}</p>
           )}
           <pre
             className={cn(
@@ -148,10 +158,11 @@ function ToolStep({ item }: { item: AgentToolItem }) {
 /** A run of tool steps: one quiet line that opens to every step. A single
  * step is shown as its own row. */
 function WorkBlock({ steps }: { steps: AgentToolItem[] }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   if (steps.length === 1) return <ToolStep item={steps[0]!} />;
   const running = steps.findLast((step) => step.status === 'running');
-  const summary = workSummary(steps);
+  const summary = workSummary(steps, t);
   const LeadIcon = running ? null : toolIcons[steps.find((step) => step.toolKind !== 'think')?.toolKind ?? 'think'];
   return (
     <div className="min-w-0">
@@ -163,8 +174,8 @@ function WorkBlock({ steps }: { steps: AgentToolItem[] }) {
           {running ? (
             <span style={running.toolKind === 'command' ? { fontFamily: fonts.mono, fontSize: 12 } : undefined}>{running.name}</span>
           ) : summary.text}
-          {summary.failed > 0 && <span className="text-red"> · {summary.failed} failed</span>}
-          {summary.declined > 0 && <span className="text-amber"> · {summary.declined} declined</span>}
+          {summary.failed > 0 && <span className="text-red"> · {t('{count} failed', { count: summary.failed })}</span>}
+          {summary.declined > 0 && <span className="text-amber"> · {t('{count} declined', { count: summary.declined })}</span>}
         </span>
         <ChevronRight className={cn('size-3 shrink-0 text-text-faint transition-transform', open && 'rotate-90')} aria-hidden />
       </button>
@@ -178,6 +189,7 @@ function WorkBlock({ steps }: { steps: AgentToolItem[] }) {
 }
 
 function Message({ item, pending }: { item: AgentMessageItem; pending: boolean }) {
+  const { t } = useI18n();
   if (item.role === 'user') {
     return (
       <div className="ml-8 max-w-[88%] self-end whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-accent-soft px-3 py-1.5 text-small leading-[1.55] text-text">
@@ -185,7 +197,7 @@ function Message({ item, pending }: { item: AgentMessageItem; pending: boolean }
       </div>
     );
   }
-  if (!item.text && pending) return <Working label="Thinking…" />;
+  if (!item.text && pending) return <Working label={t('Thinking…')} />;
   return <AgentMarkdown text={item.text} />;
 }
 
@@ -198,6 +210,7 @@ function Working({ label }: { label: string }) {
 }
 
 export function AgentTranscript({ snapshot }: { snapshot: AgentSnapshot }) {
+  const { t } = useI18n();
   const endRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
   const running = snapshot.status === 'running' || snapshot.status === 'starting';
@@ -224,13 +237,13 @@ export function AgentTranscript({ snapshot }: { snapshot: AgentSnapshot }) {
     >
       <div className="flex flex-col gap-3">
         {blocks.length === 0 && snapshot.status !== 'starting' && (
-          <p className="py-6 text-center text-meta text-text-tertiary">Send a message to start.</p>
+          <p className="py-6 text-center text-meta text-text-tertiary">{t('Send a message to start.')}</p>
         )}
         {blocks.map((block, index) => block.type === 'work'
           ? <WorkBlock key={block.id} steps={block.steps} />
           : <Message key={block.item.id} item={block.item} pending={running && index === blocks.length - 1} />)}
-        {snapshot.status === 'starting' && <Working label={`Starting the Agent…`} />}
-        {quietWork && <Working label="Working…" />}
+        {snapshot.status === 'starting' && <Working label={t('Starting the Agent…')} />}
+        {quietWork && <Working label={t('Working…')} />}
         <div ref={endRef} />
       </div>
     </div>

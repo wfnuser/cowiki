@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils';
 
 /** One row per session: what it was about, and when or what state it is in. */
 export function AgentSessionRow({ session, active, onOpen }: { session: AgentSnapshot; active?: boolean; onOpen: () => void }) {
-  const { intl } = useI18n();
+  const { intl, t } = useI18n();
   const busy = isBusy(session.status);
   const notable = busy || session.status === 'waiting' || session.status === 'failed' || session.status === 'interrupted';
   return (
@@ -26,7 +26,7 @@ export function AgentSessionRow({ session, active, onOpen }: { session: AgentSna
       {notable ? (
         <span className={cn('flex shrink-0 items-center gap-1 text-caption', session.status === 'waiting' ? 'text-amber' : busy ? 'text-accent' : 'text-red')}>
           {busy && session.status !== 'waiting' && <LoaderCircle className="size-3 animate-spin" aria-hidden />}
-          {statusLabel(session)}
+          {statusLabel(session, t)}
         </span>
       ) : (
         <span className="shrink-0 text-caption tabular-nums text-text-faint">{shortAgo(session.updatedAt, undefined, intl)}</span>
@@ -41,9 +41,10 @@ export function AgentSessionList({ sessions, activeId, onOpen }: {
   activeId: string | null;
   onOpen: (sessionId: string) => void;
 }) {
-  const groups = sessionGroups(sessions);
+  const { t } = useI18n();
+  const groups = sessionGroups([...sessions], undefined, t);
   if (groups.length === 0) {
-    return <p className="px-2 py-10 text-center text-small text-text-tertiary">No sessions yet.</p>;
+    return <p className="px-2 py-10 text-center text-small text-text-tertiary">{t('No sessions yet.')}</p>;
   }
   return (
     <div className="flex flex-col gap-4">

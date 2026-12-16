@@ -1,4 +1,5 @@
 import type { IngestFileOutcome, SourceItem } from '../api.ts';
+import type { TranslationKey } from './i18n.ts';
 
 export interface FileIngestResult {
   remainingFiles: string[];
@@ -8,21 +9,38 @@ export interface FileIngestResult {
 
 export type SourceImportKind = 'text' | 'url' | 'file';
 
-export function sourceImportProgressLabel(kind: SourceImportKind, fileCount: number): string {
+/** A translator like `useI18n().t`; tests use the English passthrough below. */
+type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
+const englishTranslate: Translate = (key, vars) => (
+  vars
+    ? key.replace(/\{(\w+)\}/g, (match, name: string) => (
+      Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match
+    ))
+    : key
+);
+
+export function sourceImportProgressLabel(
+  kind: SourceImportKind,
+  fileCount: number,
+  t: Translate = englishTranslate,
+): string {
   if (kind === 'file') {
-    return `Reading and extracting ${fileCount} source${fileCount === 1 ? '' : 's'}…`;
+    return fileCount === 1
+      ? t('Reading and extracting one source…')
+      : t('Reading and extracting {count} sources…', { count: fileCount });
   }
-  return 'Saving and indexing source…';
+  return t('Saving and indexing source…');
 }
 
-export function sourceReadyLabel(agentName: string): string {
-  return `Ready for ${agentName} to organize`;
+export function sourceReadyLabel(agentName: string, t: Translate = englishTranslate): string {
+  return t('Ready for {agent} to organize', { agent: agentName });
 }
 
-export function sourceImportStorageLabel(desktop: boolean): string {
+export function sourceImportStorageLabel(desktop: boolean, t: Translate = englishTranslate): string {
   return desktop
-    ? 'Saved locally and added to the OKF and search indexes.'
-    : 'Added to this Space and its search index.';
+    ? t('Saved locally and added to the OKF and search indexes.')
+    : t('Added to this Space and its search index.');
 }
 
 export function mergeImportedSources(

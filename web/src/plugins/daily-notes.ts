@@ -1,5 +1,6 @@
 import type { BuiltinPlugin } from './host.ts';
 import { ensureDatePage } from '../lib/date-page.ts';
+import { loadLocale } from '../lib/i18n.ts';
 import { journalPagePath } from '../lib/journal.ts';
 
 export const dailyNotesPlugin: BuiltinPlugin = {
@@ -8,7 +9,7 @@ export const dailyNotesPlugin: BuiltinPlugin = {
   setEnabled: (features, enabled) => ({ ...features, modules: { ...features.modules, journal: enabled } }),
   actions: [{ id: 'today', label: 'Today', icon: 'calendar', run: async ({ pages, features, now }) => {
     const date = now();
-    const path = await ensureDatePage(pages, features.journal, date, date);
+    const path = await ensureDatePage(pages, features.journal, date, date, loadLocale());
     await pages.open(path);
   } }],
   settings: {

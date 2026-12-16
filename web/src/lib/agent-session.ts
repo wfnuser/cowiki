@@ -1,6 +1,7 @@
 // The native Agent session contract (mirrors web/src-tauri/src/agent_runtime/
 // contract.rs). Pure functions only: no Tauri calls, so it runs under node.
 import type { AgentKind } from './agents.ts';
+import type { TranslationKey } from './i18n.ts';
 
 export type AgentStatus =
   | 'starting'
@@ -127,16 +128,31 @@ export function modelLabel(models: readonly ModelOption[], chosen: string | null
 
 export type SessionGroup = { label: string; sessions: AgentSnapshot[] };
 
+/** A translator like `useI18n().t`; callers without one get the English key. */
+type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
+const englishTranslate: Translate = (key, vars) => (
+  vars
+    ? key.replace(/\{(\w+)\}/g, (match, name: string) => (
+      Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match
+    ))
+    : key
+);
+
 /** Sessions by last activity: Today, Yesterday, Previous 7 days, Older. */
-export function sessionGroups(sessions: readonly AgentSnapshot[], now = Date.now()): SessionGroup[] {
+export function sessionGroups(
+  sessions: readonly AgentSnapshot[],
+  now = Date.now(),
+  t: Translate = englishTranslate,
+): SessionGroup[] {
   const day = new Date(now);
   day.setHours(0, 0, 0, 0);
   const today = day.getTime();
   const bounds: Array<[string, number]> = [
-    ['Today', today],
-    ['Yesterday', today - 86_400_000],
-    ['Previous 7 days', today - 7 * 86_400_000],
-    ['Older', Number.NEGATIVE_INFINITY],
+    [t('Today'), today],
+    [t('Yesterday'), today - 86_400_000],
+    [t('Previous 7 days'), today - 7 * 86_400_000],
+    [t('Older'), Number.NEGATIVE_INFINITY],
   ];
   const groups = bounds.map(([label]) => ({ label, sessions: [] as AgentSnapshot[] }));
   for (const session of [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)) {
@@ -206,17 +222,20 @@ export function orderedSessions(sessions: SessionMap): AgentSnapshot[] {
   return [...sessions.values()].sort((left, right) => right.updatedAt - left.updatedAt);
 }
 
-export function statusLabel(snapshot: Pick<AgentSnapshot, 'status' | 'closed'>): string {
-  if (snapshot.closed) return 'Closed';
+export function statusLabel(
+  snapshot: Pick<AgentSnapshot, 'status' | 'closed'>,
+  t: Translate = englishTranslate,
+): string {
+  if (snapshot.closed) return t('Closed');
   switch (snapshot.status) {
-    case 'starting': return 'Starting';
-    case 'idle': return 'Ready';
-    case 'running': return 'Working';
-    case 'waiting': return 'Needs approval';
-    case 'stopping': return 'Stopping';
-    case 'stopped': return 'Stopped';
-    case 'failed': return 'Failed';
-    case 'interrupted': return 'Interrupted';
+    case 'starting': return t('Starting');
+    case 'idle': return t('Ready');
+    case 'running': return t('Working');
+    case 'waiting': return t('Needs approval');
+    case 'stopping': return t('Stopping');
+    case 'stopped': return t('Stopped');
+    case 'failed': return t('Failed');
+    case 'interrupted': return t('Interrupted');
   }
 }
 
@@ -260,24 +279,29 @@ export function transcriptBlocks(items: readonly AgentItem[]): TranscriptBlock[]
   return blocks;
 }
 
-const STEP_NOUNS: Record<Exclude<ToolKind, 'think'>, [string, string]> = {
-  command: ['command', 'commands'],
-  file: ['edit', 'edits'],
-  search: ['lookup', 'lookups'],
-  mcp: ['tool call', 'tool calls'],
-  other: ['step', 'steps'],
+const STEP_KEYS: Record<Exclude<ToolKind, 'think'>, [TranslationKey, TranslationKey]> = {
+  command: ['{count} command', '{count} commands'],
+  file: ['{count} edit', '{count} edits'],
+  search: ['{count} lookup', '{count} lookups'],
+  mcp: ['{count} tool call', '{count} tool calls'],
+  other: ['{count} step', '{count} steps'],
 };
 
 /** One quiet line for a run of steps: "2 commands · 1 tool call". */
-export function workSummary(steps: readonly AgentToolItem[]): { text: string; failed: number; declined: number } {
+export function workSummary(
+  steps: readonly AgentToolItem[],
+  t: Translate = englishTranslate,
+): { text: string; failed: number; declined: number } {
   const counts = new Map<Exclude<ToolKind, 'think'>, number>();
   let thoughts = 0;
   for (const step of steps) {
     if (step.toolKind === 'think') thoughts += 1;
     else counts.set(step.toolKind, (counts.get(step.toolKind) ?? 0) + 1);
   }
-  const parts = [...counts.entries()].map(([kind, count]) => `${count} ${STEP_NOUNS[kind][count === 1 ? 0 : 1]}`);
-  if (parts.length === 0) parts.push(thoughts > 1 ? `Thought ${thoughts} times` : 'Thought');
+  const parts = [...counts.entries()].map(([kind, count]) => (
+    t(STEP_KEYS[kind][count === 1 ? 0 : 1], { count })
+  ));
+  if (parts.length === 0) parts.push(thoughts > 1 ? t('Thought {count} times', { count: thoughts }) : t('Thought'));
   return {
     text: parts.join(' · '),
     failed: steps.filter((step) => step.status === 'failed').length,
