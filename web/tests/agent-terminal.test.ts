@@ -36,6 +36,8 @@ test('maps the supported agents to their local CLI command', () => {
   assert.equal(agentInitialCommand('antigravity'), 'agy');
   assert.equal(agentInitialCommand('opencode'), 'opencode');
   assert.equal(agentInitialCommand('hermes'), 'hermes');
+  assert.equal(agentInitialCommand('cursor'), 'cursor-agent');
+  assert.equal(agentInitialCommand('kimi'), 'kimi');
 });
 
 test('uses human-readable names for the selected default agent', () => {
@@ -45,6 +47,8 @@ test('uses human-readable names for the selected default agent', () => {
   assert.equal(agentDisplayName('antigravity'), 'Antigravity CLI');
   assert.equal(agentDisplayName('opencode'), 'OpenCode');
   assert.equal(agentDisplayName('hermes'), 'Hermes Agent');
+  assert.equal(agentDisplayName('cursor'), 'Cursor');
+  assert.equal(agentDisplayName('kimi'), 'Kimi');
 });
 
 test('normalizes terminal dimensions to the PTY contract', () => {
@@ -103,7 +107,7 @@ test('routes terminal events only to their owning session', () => {
   assert.equal(belongsToTerminalSession(null, 'terminal-a'), false);
 });
 
-test('collapsing the Agent panel hides it without unmounting terminal sessions', () => {
+test('collapsing the Agent panel hides it without unmounting native sessions', () => {
   const mainLayout = readFileSync(
     new URL('../src/pages/MainLayout.tsx', import.meta.url),
     'utf8',
@@ -112,7 +116,7 @@ test('collapsing the Agent panel hides it without unmounting terminal sessions',
     mainLayout,
     /\{desktop && activeWorkspace\?\.localPath && \(\s*<div hidden=\{!agentPanelOpen\}/,
   );
-  assert.match(mainLayout, /hidden=\{!agentPanelOpen\}[\s\S]*<AgentTerminalPanel/);
+  assert.match(mainLayout, /hidden=\{!agentPanelOpen\}[\s\S]*<AgentPanel\b/);
   assert.doesNotMatch(
     mainLayout,
     /desktop && agentPanelOpen && activeWorkspace\?\.localPath/,
@@ -292,13 +296,13 @@ test('Review routes round-trip draft, Agent Change, and cloud detail targets', (
   ];
 
   for (const target of targets) {
-    const path = reviewRoute('qinghao', 'general', target);
+    const path = reviewRoute('wfnuser', 'general', target);
     assert.deepEqual(parseReviewRoute(path, workspaces), {
       workspaceSlug: 'general',
       target,
     });
   }
-  assert.deepEqual(parseReviewRoute('/qinghao/general/reviews', workspaces), {
+  assert.deepEqual(parseReviewRoute('/wfnuser/general/reviews', workspaces), {
     workspaceSlug: 'general',
     target: null,
   });
@@ -334,5 +338,7 @@ test('the local Review inbox stays a list and renders diffs only in detail', () 
 
   assert.equal(inbox.includes("from './DiffView'"), false);
   assert.match(detail, /<DiffView diffs=\{diffs\}/);
-  assert.match(detail, /Create Checkpoint/);
+  assert.match(detail, /Commit draft/);
+  assert.match(detail, /Draft committed\./);
+  assert.doesNotMatch(detail, /Create checkpoint/);
 });

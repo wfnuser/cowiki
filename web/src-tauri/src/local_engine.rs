@@ -1,16 +1,18 @@
 use git2::build::CheckoutBuilder;
 use git2::{
-    DiffOptions, IndexEntry, IndexTime, Oid, Repository, RepositoryInitOptions, Signature,
-    StatusOptions,
+    IndexEntry, IndexTime, Oid, Repository, RepositoryInitOptions, Signature, StatusOptions,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::knowledge_index::{self, SearchHit};
@@ -18,8 +20,15 @@ use crate::okf::{self, DocumentKind};
 use crate::web_source::{self, WebSourceSnapshot};
 
 mod agent_changes;
+#[cfg(test)]
+mod benchmarks;
 mod comments;
-pub use crate::knowledge_index::BrokenLink;
+
+/// Stable error code for a page or asset that does not exist. Messaging is
+/// localized by the OS, so the UI matches this code instead of parsing it.
+pub const NOT_FOUND_ERROR: &str = "cowiki:not_found";
+pub use crate::knowledge_index::{BrokenLink, HybridSearchOptions, HybridSearchResult, IndexStats};
+pub use crate::okf::OkfValidationReport;
 pub use agent_changes::AgentChange;
 pub use comments::{CommentMember, PageComment, PageCommentsResponse};
 
@@ -157,6 +166,15 @@ fn ignore_portable_cloud_link(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A page with the time its file last changed on this device.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentPage {
+    pub path: String,
+    pub title: String,
+    pub modified_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint {
@@ -196,6 +214,31 @@ pub struct PageFull {
     pub body: String,
     pub edited_by: Option<String>,
     pub edited_at: Option<i64>,
+    pub provenance: Option<PageProvenance>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PageProvenance {
+    pub commit: Option<CommitProvenance>,
+    pub agents: Vec<AgentProvenance>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitProvenance {
+    pub oid: String,
+    pub summary: String,
+    pub author: String,
+    pub committed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProvenance {
+    pub name: String,
+    pub change_id: String,
+    pub task: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -223,10 +266,19 @@ pub struct SourceContent {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SemanticHit {
+    pub slug: String,
+    pub title: String,
+    pub summary: String,
+    pub similarity: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SearchResponse {
     pub keyword: Vec<SearchHit>,
-    pub semantic: Vec<SearchHit>,
+    pub semantic: Vec<SemanticHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,7 +318,39 @@ pub struct LocalEngine {
     // cannot join this protocol, so merge still performs its final no-follow
     // content CAS immediately before each replacement.
     mutation_lock: Arc<Mutex<()>>,
+    /// Per-Space draft fingerprints for automatic checkpoints (memory only).
+    auto_checkpoints: Arc<Mutex<HashMap<String, AutoCheckpointState>>>,
+    auto_checkpoint_enabled: Arc<AtomicBool>,
+    /// Raw-byte snapshot cache: worktree root -> relative path -> written blob
+    /// plus the stat fingerprint it was read from. Unchanged files reuse their
+    /// blob instead of being read and hashed on every refresh (memory only).
+    snapshot_cache: SnapshotCache,
 }
+
+/// One cached raw-byte blob for a worktree file, keyed by its stat fingerprint.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedSnapshotFile {
+    blob: Oid,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    /// When the bytes were read. A file written within a timestamp tick of
+    /// this moment is treated as racy and re-read (same-tick edits can keep
+    /// both size and mtime).
+    recorded_at: std::time::SystemTime,
+}
+
+pub(super) type SnapshotCache = Arc<Mutex<HashMap<PathBuf, HashMap<PathBuf, CachedSnapshotFile>>>>;
+
+/// What the automatic checkpoint last saw in a Space's draft.
+#[derive(Debug, Clone, Copy)]
+struct AutoCheckpointState {
+    seen: u64,
+    since: Instant,
+    saved: Option<u64>,
+}
+
+pub const AUTO_CHECKPOINT_LABEL: &str = "Auto checkpoint";
+pub const QUIT_CHECKPOINT_LABEL: &str = "Checkpoint on quit";
 
 impl LocalEngine {
     pub fn open(metadata_dir: &Path) -> Result<Self, String> {
@@ -302,6 +386,9 @@ impl LocalEngine {
             search_index_checked: Arc::new(Mutex::new(false)),
             backlinks_checked: Arc::new(Mutex::new(HashSet::new())),
             mutation_lock: Arc::new(Mutex::new(())),
+            auto_checkpoints: Arc::new(Mutex::new(HashMap::new())),
+            auto_checkpoint_enabled: Arc::new(AtomicBool::new(true)),
+            snapshot_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         engine.prepare_registered_spaces()?;
         Ok(engine)
@@ -415,8 +502,7 @@ impl LocalEngine {
             Err(_) => {
                 let mut options = RepositoryInitOptions::new();
                 options.initial_head("main");
-                Repository::init_opts(&local_path, &options)
-                    .map_err(|e| format!("cannot initialize local Git repository: {e}"))?
+                Repository::init_opts(&local_path, &options).map_err(git_repository_error)?
             }
         };
         if portable_cloud_link_path(&local_path).is_file() {
@@ -461,6 +547,11 @@ impl LocalEngine {
             .list_spaces()?
             .into_iter()
             .find(|space| space.local_path == path))
+    }
+
+    /// CoWiki's private metadata directory (never inside a Space).
+    pub fn metadata_dir(&self) -> &Path {
+        &self.metadata_dir
     }
 
     pub fn find_space(&self, slug: &str) -> Result<Space, String> {
@@ -597,12 +688,153 @@ impl LocalEngine {
         } else {
             std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
         }
-        okf::refresh_progressive_indexes(&space.local_path)?;
+        // Only the written page and the folder listings above it can change.
+        okf::refresh_indexes_for(&space.local_path, &relative)?;
+        let mut changed = vec![relative.clone()];
+        let mut directory = relative.clone();
+        while directory.pop() {
+            changed.push(directory.join("index.md"));
+            if directory.as_os_str().is_empty() {
+                break;
+            }
+        }
         let mut db = self
             .db
             .lock()
             .map_err(|_| "local database lock poisoned".to_string())?;
-        knowledge_index::rebuild_space(&mut db, &space.id, &space.local_path)
+        knowledge_index::index_paths(&mut db, &space.id, &space.local_path, &changed)
+    }
+
+    pub fn read_space_config(&self, space_slug: &str) -> Result<Option<serde_json::Value>, String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::read_space_config(&space.local_path)
+    }
+
+    pub fn write_space_config(
+        &self,
+        space_slug: &str,
+        config: &serde_json::Value,
+    ) -> Result<(), String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::write_space_config(&space.local_path, config)
+    }
+
+    pub fn task_sources(
+        &self,
+        space_slug: &str,
+    ) -> Result<Vec<crate::personal::TaskSource>, String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::task_sources(&space.local_path)
+    }
+
+    pub fn card_sources(
+        &self,
+        space_slug: &str,
+    ) -> Result<Vec<crate::personal::TaskSource>, String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::card_sources(&space.local_path)
+    }
+
+    pub fn read_card_reviews(&self, space_slug: &str) -> Result<Option<serde_json::Value>, String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::read_review_state(&self.metadata_dir, &space.id)
+    }
+
+    pub fn write_card_reviews(
+        &self,
+        space_slug: &str,
+        state: &serde_json::Value,
+    ) -> Result<(), String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::write_review_state(&self.metadata_dir, &space.id, state)
+    }
+
+    pub fn read_asset(
+        &self,
+        space_slug: &str,
+        from_path: &str,
+        target: &str,
+    ) -> Result<crate::personal::AssetBytes, String> {
+        let space = self.find_space(space_slug)?;
+        crate::personal::read_asset(&space.local_path, from_path, target)
+    }
+
+    /// Copy an Obsidian vault into `destination`, seed its Space settings and
+    /// import report, then register the copy as a Space. The vault itself is
+    /// only read.
+    pub fn import_obsidian_vault(
+        &self,
+        name: &str,
+        slug: &str,
+        source: &Path,
+        destination: &Path,
+        space_config: &serde_json::Value,
+        report_markdown: &str,
+    ) -> Result<Space, String> {
+        validate_slug(slug)?;
+        if self.list_spaces()?.iter().any(|space| space.slug == slug) {
+            return Err(format!("a Space named '{slug}' already exists"));
+        }
+        // Everything is checked before anything in the folder is written.
+        let resume = crate::obsidian::finished_copy_of(source, destination)?;
+        if resume {
+            let folder = destination.canonicalize().map_err(|e| e.to_string())?;
+            if let Some(existing) = self.space_by_path(&folder)? {
+                return Err(format!(
+                    "this vault is already imported as the Space \"{}\" in {}; open it, or choose another folder for a fresh copy",
+                    existing.name,
+                    folder.display()
+                ));
+            }
+        } else {
+            crate::obsidian::copy_vault(source, destination)?;
+        }
+        crate::obsidian::exclude_large_files_from_git(destination)?;
+        // When resuming, the copy may already hold settings and a report; keep them.
+        let keep_config = resume
+            && destination
+                .join(crate::personal::SPACE_CONFIG_PATH)
+                .exists();
+        if space_config.is_object() && !keep_config {
+            crate::personal::write_space_config(destination, space_config)?;
+        }
+        let report = destination.join("CoWiki Import Report.md");
+        let keep_report = resume && report.exists();
+        if !report_markdown.trim().is_empty() && !keep_report {
+            std::fs::write(&report, report_markdown).map_err(|error| error.to_string())?;
+        }
+        // Record the untouched copy first, so the later OKF normalization is a
+        // separate, reviewable commit instead of thousands of loose drafts.
+        commit_imported_copy(destination, name)?;
+        self.register_imported_copy(name, slug, destination)
+    }
+
+    /// Like `add_space`, but for a fresh import copy. The vault it came from
+    /// is the backup, so OKF normalization runs in place without the
+    /// full-tree snapshot that protects folders opened in place (that
+    /// snapshot would also put every large attachment into Git).
+    fn register_imported_copy(
+        &self,
+        name: &str,
+        slug: &str,
+        folder: &Path,
+    ) -> Result<Space, String> {
+        let local_path = folder.canonicalize().map_err(|e| e.to_string())?;
+        if let Some(existing) = self.space_by_path(&local_path)? {
+            return Ok(existing);
+        }
+        let repo = Repository::open(&local_path)
+            .map_err(|error| format!("cannot open the imported copy: {error}"))?;
+        ensure_local_main(&repo)?;
+        if okf::needs_migration(&local_path)? {
+            okf::ensure_bundle(&local_path).map_err(|error| {
+                format!("cannot prepare the imported copy: {error}. Import again to retry.")
+            })?;
+            commit_okf_migration(&repo)?;
+        }
+        let space = self.insert_space(name, slug, &local_path)?;
+        self.rebuild_search_index(&space.slug)?;
+        Ok(space)
     }
 
     pub fn create_folder(
@@ -802,10 +1034,9 @@ impl LocalEngine {
                 .to_string_lossy()
                 .into_owned();
             if let Some(hash) = content_hash {
-                // Older web imports used only the content hash for collisions.
-                // Find their original paths before selecting a URL-specific name,
-                // so a re-import preserves annotations even if earlier slots moved.
-                if source_url.is_some() {
+                // Older imports used only the original content hash for collisions.
+                // Check those paths before selecting a URL- or extraction-specific name.
+                if source_url.is_some() || extraction_hash.is_some() {
                     for suffix_len in [8, 16, 32, hash.len()] {
                         let suffix = hash.get(..suffix_len).unwrap_or(hash);
                         let legacy = candidate.with_file_name(format!("{stem}-{suffix}.md"));
@@ -896,7 +1127,9 @@ impl LocalEngine {
         knowledge_index::refresh_space(&mut db, &space.id, &space.local_path)
     }
 
-    pub fn rename_path(&self, space_slug: &str, from: &str, to: &str) -> Result<(), String> {
+    /// Rename or move a page or folder and update links to it (and relative
+    /// links inside it) in other pages. Returns how many pages were updated.
+    pub fn rename_path(&self, space_slug: &str, from: &str, to: &str) -> Result<usize, String> {
         let space = self.find_space(space_slug)?;
         okf::ensure_supported_for_write(&space.local_path)?;
         let from = ui_path(&space.local_path, from)?;
@@ -918,9 +1151,41 @@ impl LocalEngine {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
+        let before = knowledge_index::FileIndex::scan(&space.local_path)?;
         std::fs::rename(&from, &to).map_err(|error| format!("cannot rename item: {error}"))?;
+        let relative = |path: &Path| {
+            path.strip_prefix(&space.local_path)
+                .unwrap_or(path)
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        if to.is_file() {
+            retitle_renamed_page(&from, &to)?;
+        }
+        let after = knowledge_index::FileIndex::scan(&space.local_path)?;
+        let pages = after
+            .files()
+            .iter()
+            // Folder listings are regenerated below.
+            .filter(|path| {
+                !path.starts_with(".cowiki/")
+                    && !matches!(path.rsplit('/').next(), Some("index.md" | "log.md"))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let updated = crate::link_rewrite::update_links_after_move(
+            &space.local_path,
+            &relative(&from),
+            &relative(&to),
+            &before,
+            &after,
+            &pages,
+        )?;
         okf::refresh_progressive_indexes(&space.local_path)?;
-        self.rebuild_search_index(space_slug)
+        self.rebuild_search_index(space_slug)?;
+        Ok(updated.len())
     }
 
     pub fn delete_path(&self, space_slug: &str, value: &str) -> Result<(), String> {
@@ -948,17 +1213,69 @@ impl LocalEngine {
         read_page_tree(&space.local_path, &space.local_path)
     }
 
+    /// Pages whose files changed most recently, newest first.
+    pub fn recent_pages(&self, space_slug: &str, limit: usize) -> Result<Vec<RecentPage>, String> {
+        let space = self.find_space(space_slug)?;
+        let mut pages = Vec::new();
+        collect_recent_pages(
+            &space.local_path,
+            &read_page_tree(&space.local_path, &space.local_path)?,
+            &mut pages,
+        );
+        pages.sort_by(|a, b| {
+            b.modified_at
+                .cmp(&a.modified_at)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        pages.truncate(limit.clamp(1, 50));
+        Ok(pages)
+    }
+
+    pub fn read_html_asset(
+        &self,
+        space_slug: &str,
+        document_path: &str,
+        asset_path: &str,
+    ) -> Result<Vec<u8>, String> {
+        let space = self.find_space(space_slug)?;
+        crate::html_assets::read_asset(&space.local_path, document_path, asset_path)
+    }
+
     pub fn get_page(&self, space_slug: &str, slug: &str) -> Result<PageFull, String> {
         let space = self.find_space(space_slug)?;
-        let relative = okf::concept_relative_path(slug)?;
+        let relative = if crate::html_assets::is_html(Path::new(slug)) {
+            ui_path(&space.local_path, slug)?;
+            PathBuf::from(slug)
+        } else {
+            okf::concept_relative_path(slug)?
+        };
         let path = checked_space_path(&space.local_path, &relative)?;
-        let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let title = markdown_title(&body).unwrap_or_else(|| {
-            path.file_stem()
+        let body = if crate::html_assets::is_html(&path) {
+            String::from_utf8(crate::html_assets::read_limited(&path)?)
+                .map_err(|e| e.to_string())?
+        } else {
+            std::fs::read_to_string(&path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => NOT_FOUND_ERROR.to_string(),
+                _ => error.to_string(),
+            })?
+        };
+        let title = if crate::html_assets::is_html(&path) {
+            path.file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string()
-        });
+        } else {
+            markdown_title(&body).unwrap_or_else(|| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            })
+        };
+        let provenance = page_provenance(
+            &Repository::open(&space.local_path).map_err(|e| e.to_string())?,
+            &relative,
+        )?;
         Ok(PageFull {
             meta: PageMeta {
                 slug: slug.to_string(),
@@ -972,6 +1289,7 @@ impl LocalEngine {
             body,
             edited_by: None,
             edited_at: None,
+            provenance,
         })
     }
 
@@ -1106,15 +1424,73 @@ impl LocalEngine {
         limit: usize,
     ) -> Result<SearchResponse, String> {
         let space = self.find_space(space_slug)?;
-        let keyword = self
-            .search_pages(space_slug, query, limit)?
+        if query.trim().is_empty() {
+            return Ok(SearchResponse {
+                keyword: Vec::new(),
+                semantic: Vec::new(),
+            });
+        }
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| "local database lock poisoned".to_string())?;
+        self.refresh_search_index(&mut db, &space)?;
+        let keyword: Vec<SearchHit> = knowledge_index::search(&db, &space.id, query, limit)?
             .into_iter()
             .filter_map(|hit| ui_search_hit(&space.local_path, hit))
             .collect();
-        Ok(SearchResponse {
-            keyword,
-            semantic: Vec::new(),
-        })
+
+        let keyword_slugs: HashSet<String> = keyword.iter().map(|hit| hit.slug.clone()).collect();
+        let semantic_limit = limit.clamp(1, 8);
+        self.prepare_backlinks(&mut db, &space.id)?;
+        let hybrid = knowledge_index::hybrid_search(
+            &db,
+            &space.id,
+            &space.local_path,
+            query,
+            &HybridSearchOptions {
+                token_budget: Some(1200),
+                max_hops: Some(2),
+                seed_top_k: Some(6),
+                include_backlinks: Some(true),
+                exclude_retired: Some(true),
+                follow_redirects: Some(true),
+                use_okf_governance: Some(true),
+                use_lexical: Some(true),
+                use_vector: Some(true),
+                use_graph_expansion: Some(true),
+                ..Default::default()
+            },
+        )?;
+
+        let mut seen_semantic = HashSet::new();
+        let mut semantic = Vec::new();
+        for item in hybrid.evidence {
+            let Some(slug) = ui_concept_slug(&item.page_path) else {
+                continue;
+            };
+            if keyword_slugs.contains(&slug) || !seen_semantic.insert(slug.clone()) {
+                continue;
+            }
+            let summary = format_semantic_summary(&item);
+            let source = match item.retrieval_channel.as_str() {
+                "graph_1hop" | "graph_2hop" | "graph_anchor" => "graph".to_string(),
+                "vector" => "vector".to_string(),
+                _ => "hybrid".to_string(),
+            };
+            semantic.push(SemanticHit {
+                slug,
+                title: item.page_title,
+                summary,
+                similarity: item.score,
+                source,
+            });
+            if semantic.len() >= semantic_limit {
+                break;
+            }
+        }
+
+        Ok(SearchResponse { keyword, semantic })
     }
 
     pub fn list_backlinks(
@@ -1129,7 +1505,7 @@ impl LocalEngine {
             .map_err(|_| "local database lock poisoned".to_string())?;
         self.refresh_search_index(&mut db, &space)?;
         self.prepare_backlinks(&mut db, &space.id)?;
-        knowledge_index::backlinks(&db, &space.id, target_path)
+        knowledge_index::backlinks(&db, &space.id, &space.local_path, target_path)
     }
 
     pub fn list_broken_links(&self, space_slug: &str) -> Result<Vec<BrokenLink>, String> {
@@ -1143,6 +1519,33 @@ impl LocalEngine {
         knowledge_index::broken_links(&db, &space.id, &space.local_path)
     }
 
+    pub fn hybrid_search(
+        &self,
+        space_slug: &str,
+        query: &str,
+        options: &HybridSearchOptions,
+    ) -> Result<HybridSearchResult, String> {
+        let space = self.find_space(space_slug)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| "local database lock poisoned".to_string())?;
+        self.refresh_search_index(&mut db, &space)?;
+        self.prepare_backlinks(&mut db, &space.id)?;
+        knowledge_index::hybrid_search(&db, &space.id, &space.local_path, query, options)
+    }
+
+    pub fn validate_okf(
+        &self,
+        space_slug: &str,
+        as_of: Option<&str>,
+        check_links: bool,
+    ) -> Result<OkfValidationReport, String> {
+        let space = self.find_space(space_slug)?;
+        okf::validate_bundle(&space.local_path, as_of, check_links)
+    }
+
+    #[cfg(test)]
     pub fn indexed_page_count(&self, space_slug: &str) -> Result<usize, String> {
         let space = self.find_space(space_slug)?;
         let mut db = self
@@ -1151,6 +1554,17 @@ impl LocalEngine {
             .map_err(|_| "local database lock poisoned".to_string())?;
         self.refresh_search_index(&mut db, &space)?;
         knowledge_index::page_count(&db, &space.id)
+    }
+
+    pub fn index_stats(&self, space_slug: &str) -> Result<IndexStats, String> {
+        let space = self.find_space(space_slug)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| "local database lock poisoned".to_string())?;
+        self.refresh_search_index(&mut db, &space)?;
+        self.prepare_backlinks(&mut db, &space.id)?;
+        knowledge_index::index_stats(&db, &space.id)
     }
 
     pub fn get_page_by_path(
@@ -1179,6 +1593,10 @@ impl LocalEngine {
             DocumentKind::Concept if normalized.starts_with(".cowiki/sources/") => "source",
             _ => "page",
         };
+        let provenance = page_provenance(
+            &Repository::open(&space.local_path).map_err(|e| e.to_string())?,
+            relative,
+        )?;
         Ok(PageFull {
             meta: PageMeta {
                 slug,
@@ -1192,6 +1610,7 @@ impl LocalEngine {
             body,
             edited_by: None,
             edited_at: None,
+            provenance,
         })
     }
 
@@ -1252,20 +1671,7 @@ impl LocalEngine {
         name: Option<&str>,
     ) -> Result<Checkpoint, String> {
         let repo = self.repo(space_slug)?;
-        let root = repo
-            .workdir()
-            .ok_or_else(|| "local Space repository has no working directory".to_string())?;
-        let mut snapshot = repo.index().map_err(|error| error.to_string())?;
-        reset_index_to_head(&repo, &mut snapshot)?;
-        for relative in draft_statuses(&repo)? {
-            let path = Path::new(&relative);
-            if root.join(path).symlink_metadata().is_ok() {
-                snapshot.add_path(path).map_err(|error| error.to_string())?;
-            } else {
-                let _ = snapshot.remove_path(path);
-            }
-        }
-        let tree_id = snapshot.write_tree().map_err(|error| error.to_string())?;
+        let tree_id = draft_tree(&repo)?;
         let tree = repo.find_tree(tree_id).map_err(|error| error.to_string())?;
         let parent_oid = checkpoint_tip(&repo)?.or_else(|| {
             repo.head()
@@ -1307,6 +1713,92 @@ impl LocalEngine {
             name: label,
             created_at: signature.when().seconds(),
         })
+    }
+
+    pub fn set_auto_checkpoint(&self, enabled: bool) {
+        self.auto_checkpoint_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Save a checkpoint once the draft has stopped changing for `settle`.
+    /// Call it periodically; it only checks file status until then.
+    pub fn auto_checkpoint(
+        &self,
+        space_slug: &str,
+        settle: Duration,
+    ) -> Result<Option<Checkpoint>, String> {
+        self.auto_checkpoint_at(space_slug, settle, Instant::now())
+    }
+
+    pub(crate) fn auto_checkpoint_at(
+        &self,
+        space_slug: &str,
+        settle: Duration,
+        now: Instant,
+    ) -> Result<Option<Checkpoint>, String> {
+        if !self.auto_checkpoint_enabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let repo = self.repo(space_slug)?;
+        let fingerprint = draft_fingerprint(&repo)?;
+        {
+            let mut states = self
+                .auto_checkpoints
+                .lock()
+                .map_err(|_| "automatic checkpoint state is unavailable".to_string())?;
+            let Some(fingerprint) = fingerprint else {
+                states.remove(space_slug);
+                return Ok(None);
+            };
+            let state = states
+                .entry(space_slug.to_string())
+                .or_insert(AutoCheckpointState {
+                    seen: fingerprint,
+                    since: now,
+                    saved: None,
+                });
+            if state.seen != fingerprint {
+                state.seen = fingerprint;
+                state.since = now;
+                return Ok(None);
+            }
+            if state.saved == Some(fingerprint) || now.duration_since(state.since) < settle {
+                return Ok(None);
+            }
+            state.saved = Some(fingerprint);
+        }
+        if draft_matches_latest_checkpoint(&repo)? {
+            return Ok(None);
+        }
+        self.create_checkpoint(space_slug, Some(AUTO_CHECKPOINT_LABEL))
+            .map(Some)
+    }
+
+    /// Checkpoint every Space whose draft differs from its latest
+    /// checkpoint; used when the app quits. Failures are skipped.
+    pub fn checkpoint_unsaved_drafts(&self) -> Vec<String> {
+        if !self.auto_checkpoint_enabled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(spaces) = self.list_spaces() else {
+            return Vec::new();
+        };
+        let mut saved = Vec::new();
+        for space in spaces {
+            let Ok(repo) = self.repo(&space.slug) else {
+                continue;
+            };
+            let unsaved = matches!(draft_fingerprint(&repo), Ok(Some(_)))
+                && matches!(draft_matches_latest_checkpoint(&repo), Ok(false));
+            if unsaved
+                && self
+                    .create_checkpoint(&space.slug, Some(QUIT_CHECKPOINT_LABEL))
+                    .is_ok()
+            {
+                saved.push(space.slug);
+            }
+        }
+        saved
     }
 
     pub fn submit(&self, space_slug: &str, paths: &[String]) -> Result<SubmitResult, String> {
@@ -1373,17 +1865,24 @@ impl LocalEngine {
         let signature = Signature::now(author_name.trim(), author_email.trim())
             .map_err(|e| format!("invalid commit identity: {e}"))?;
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-        if let Err(error) = repo.commit(
+        let agent_contributions =
+            agent_changes::pending_merged_agent_contributions(&repo, parent.as_ref(), &tree)?;
+        let commit_message = commit_message_with_agent_trailers(message, &agent_contributions);
+        let commit_oid = match repo.commit(
             Some("HEAD"),
             &signature,
             &signature,
-            message,
+            &commit_message,
             &tree,
             &parents,
         ) {
-            rollback_migration(&repo, root, &backup)?;
-            return Err(error.to_string());
-        }
+            Ok(oid) => oid,
+            Err(error) => {
+                rollback_migration(&repo, root, &backup)?;
+                return Err(error.to_string());
+            }
+        };
+        agent_changes::mark_agent_contributions_committed(&repo, commit_oid, &agent_contributions);
         delete_migration_backup(&repo, &backup.reference)?;
         Ok(SubmitResult { committed: true })
     }
@@ -1447,12 +1946,21 @@ impl LocalEngine {
         let space = self.find_space(space_slug)?;
         let repo = Repository::open(&space.local_path).map_err(|error| error.to_string())?;
         if okf::ensure_supported_for_write(&space.local_path).is_ok() {
-            let backup = create_migration_backup(&repo, &space.local_path)?;
-            if let Err(error) = okf::ensure_bundle(&space.local_path) {
-                rollback_migration(&repo, &space.local_path, &backup)?;
-                return Err(error);
+            // This runs whenever a Space is opened. The full backup hashes
+            // every byte (ignored attachments included) and leaves them in
+            // .git, so take it only when the content actually needs migrating.
+            if okf::needs_content_migration(&space.local_path)? {
+                let backup = create_migration_backup(&repo, &space.local_path)?;
+                if let Err(error) = okf::ensure_bundle(&space.local_path) {
+                    rollback_migration(&repo, &space.local_path, &backup)?;
+                    return Err(error);
+                }
+                delete_migration_backup(&repo, &backup.reference)?;
+            } else {
+                // A stale listing (including a new folder) is not a migration:
+                // restore only the indexes this refresh touches if it fails.
+                okf::refresh_review_indexes(&space.local_path)?;
             }
-            delete_migration_backup(&repo, &backup.reference)?;
         }
         let mut options = StatusOptions::new();
         options
@@ -1525,26 +2033,122 @@ fn draft_statuses(repo: &Repository) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn draft_changed_files(repo: &Repository) -> Result<usize, String> {
-    let baseline_oid = checkpoint_tip(repo)?.or_else(|| {
+/// The tree a checkpoint of the current draft would record.
+fn draft_tree(repo: &Repository) -> Result<Oid, String> {
+    let root = repo
+        .workdir()
+        .ok_or_else(|| "local Space repository has no working directory".to_string())?;
+    let mut snapshot = repo.index().map_err(|error| error.to_string())?;
+    reset_index_to_head(repo, &mut snapshot)?;
+    for relative in draft_statuses(repo)? {
+        let path = Path::new(&relative);
+        if root.join(path).symlink_metadata().is_ok() {
+            snapshot.add_path(path).map_err(|error| error.to_string())?;
+        } else {
+            let _ = snapshot.remove_path(path);
+        }
+    }
+    snapshot.write_tree().map_err(|error| error.to_string())
+}
+
+/// Whether the draft is exactly what the latest checkpoint (or, without
+/// one, the last commit) already records.
+fn draft_matches_latest_checkpoint(repo: &Repository) -> Result<bool, String> {
+    let baseline = checkpoint_tip(repo)?.or_else(|| {
         repo.head()
             .ok()
             .and_then(|head| head.peel_to_commit().ok())
             .map(|commit| commit.id())
     });
-    let baseline = baseline_oid
-        .map(|oid| {
+    let Some(baseline) = baseline else {
+        return Ok(false);
+    };
+    let tree = repo
+        .find_commit(baseline)
+        .map_err(|error| error.to_string())?
+        .tree_id();
+    Ok(draft_tree(repo)? == tree)
+}
+
+/// A cheap fingerprint of the draft (changed paths with their sizes and
+/// modification times), or None when nothing differs from the last commit.
+fn draft_fingerprint(repo: &Repository) -> Result<Option<u64>, String> {
+    let root = repo
+        .workdir()
+        .ok_or_else(|| "local Space repository has no working directory".to_string())?;
+    let paths = draft_statuses(repo)?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for relative in &paths {
+        relative.hash(&mut hasher);
+        match root.join(relative).symlink_metadata() {
+            Ok(metadata) => {
+                metadata.len().hash(&mut hasher);
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|elapsed| elapsed.as_nanos())
+                    .hash(&mut hasher);
+            }
+            Err(_) => "deleted".hash(&mut hasher),
+        }
+    }
+    Ok(Some(hasher.finish()))
+}
+
+/// Files whose content differs from the latest checkpoint (or the last
+/// commit). Only paths Git reports as changed, plus paths that differ between
+/// the checkpoint and the last commit, are hashed; unchanged files, such as
+/// large attachments, are never read.
+fn draft_changed_files(repo: &Repository) -> Result<usize, String> {
+    let root = repo
+        .workdir()
+        .ok_or_else(|| "local Space repository has no working directory".to_string())?;
+    let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+    let baseline_tree = match checkpoint_tip(repo)? {
+        Some(oid) => Some(
             repo.find_commit(oid)
                 .and_then(|commit| commit.tree())
-                .map_err(|error| error.to_string())
-        })
-        .transpose()?;
-    let mut options = DiffOptions::new();
-    options.include_untracked(true).recurse_untracked_dirs(true);
-    let diff = repo
-        .diff_tree_to_workdir(baseline.as_ref(), Some(&mut options))
-        .map_err(|error| error.to_string())?;
-    Ok(diff.deltas().count())
+                .map_err(|error| error.to_string())?,
+        ),
+        None => head_tree.clone(),
+    };
+    let mut candidates: std::collections::BTreeSet<String> =
+        draft_statuses(repo)?.into_iter().collect();
+    if let (Some(head), Some(baseline)) = (head_tree.as_ref(), baseline_tree.as_ref()) {
+        if head.id() != baseline.id() {
+            let diff = repo
+                .diff_tree_to_tree(Some(head), Some(baseline), None)
+                .map_err(|error| error.to_string())?;
+            for delta in diff.deltas() {
+                for file in [delta.old_file(), delta.new_file()] {
+                    if let Some(path) = file.path() {
+                        candidates.insert(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = 0;
+    for relative in candidates {
+        let recorded = baseline_tree
+            .as_ref()
+            .and_then(|tree| tree.get_path(Path::new(&relative)).ok())
+            .map(|entry| entry.id());
+        let path = root.join(&relative);
+        let current = if path.is_file() {
+            Some(Oid::hash_file(git2::ObjectType::Blob, &path).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        if recorded != current {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 fn reset_index_to_head(repo: &Repository, index: &mut git2::Index) -> Result<(), String> {
@@ -1570,15 +2174,20 @@ fn commit_index(repo: &Repository, index: &mut git2::Index) -> Result<SubmitResu
     let signature =
         Signature::now("CoWiki Local", "local@cowiki.app").map_err(|error| error.to_string())?;
     let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-    repo.commit(
-        Some("HEAD"),
-        &signature,
-        &signature,
-        "Update local Space",
-        &tree,
-        &parents,
-    )
-    .map_err(|error| error.to_string())?;
+    let contributions =
+        agent_changes::pending_merged_agent_contributions(repo, parent.as_ref(), &tree)?;
+    let message = commit_message_with_agent_trailers("Update local Space", &contributions);
+    let commit_oid = repo
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &message,
+            &tree,
+            &parents,
+        )
+        .map_err(|error| error.to_string())?;
+    agent_changes::mark_agent_contributions_committed(repo, commit_oid, &contributions);
     Ok(SubmitResult { committed: true })
 }
 
@@ -1654,8 +2263,8 @@ fn stage_deterministic_okf_artifacts(
     Ok(())
 }
 
-fn ui_search_hit(_root: &Path, mut hit: SearchHit) -> Option<SearchHit> {
-    let without_extension = hit.path.strip_suffix(".md").unwrap_or(&hit.path);
+fn ui_concept_slug(path: &str) -> Option<String> {
+    let without_extension = path.strip_suffix(".md").unwrap_or(path);
     if without_extension == "index"
         || without_extension == "log"
         || without_extension.ends_with("/index")
@@ -1664,7 +2273,29 @@ fn ui_search_hit(_root: &Path, mut hit: SearchHit) -> Option<SearchHit> {
     {
         return None;
     }
-    hit.slug = without_extension.to_string();
+    Some(without_extension.to_string())
+}
+
+fn format_semantic_summary(item: &knowledge_index::HybridEvidenceItem) -> String {
+    let body_line = item
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let excerpt: String = body_line.chars().take(140).collect();
+    if item.section_heading.is_empty() || item.section_heading == item.page_title {
+        excerpt
+    } else if excerpt.is_empty() {
+        item.section_heading.clone()
+    } else {
+        format!("{} — {}", item.section_heading, excerpt)
+    }
+}
+
+fn ui_search_hit(_root: &Path, mut hit: SearchHit) -> Option<SearchHit> {
+    hit.slug = ui_concept_slug(&hit.path)?;
     Some(hit)
 }
 
@@ -1689,6 +2320,50 @@ fn safe_repo_path(value: &str) -> Result<&Path, String> {
         return Err("invalid reviewed path".to_string());
     }
     Ok(path)
+}
+
+/// Commit every file of a freshly imported copy as one "Import" commit. A
+/// retried import that already has history gets a follow-up commit only when
+/// files changed.
+fn commit_imported_copy(root: &Path, name: &str) -> Result<(), String> {
+    let repo = match Repository::open(root) {
+        Ok(repo) => repo,
+        Err(_) => {
+            let mut options = RepositoryInitOptions::new();
+            options.initial_head("main");
+            Repository::init_opts(root, &options).map_err(git_repository_error)?
+        }
+    };
+    let mut index = repo.index().map_err(|error| error.to_string())?;
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .map_err(|error| error.to_string())?;
+    index
+        .update_all(["*"].iter(), None)
+        .map_err(|error| error.to_string())?;
+    index.write().map_err(|error| error.to_string())?;
+    let tree_id = index.write_tree().map_err(|error| error.to_string())?;
+    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    if parent
+        .as_ref()
+        .is_some_and(|commit| commit.tree_id() == tree_id)
+    {
+        return Ok(());
+    }
+    let tree = repo.find_tree(tree_id).map_err(|error| error.to_string())?;
+    let signature =
+        Signature::now("CoWiki Local", "local@cowiki.app").map_err(|error| error.to_string())?;
+    let parents = parent.iter().collect::<Vec<_>>();
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        &format!("Import Obsidian vault \"{}\"", name.trim()),
+        &tree,
+        &parents,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn commit_initial_okf_indexes(repo: &Repository, root: &Path) -> Result<(), String> {
@@ -1835,9 +2510,56 @@ struct MigrationBackup {
     directories: Vec<PathBuf>,
 }
 
+// Temporary snapshots represent filesystem bytes, independent of a user's Git
+// clean/smudge or core.autocrlf settings. The caller never writes this index.
+fn add_worktree_bytes_to_index(
+    repo: &Repository,
+    index: &mut git2::Index,
+    root: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    index
+        .add_path(relative)
+        .map_err(|error| error.to_string())?;
+    let mut entry = index
+        .get_path(relative, 0)
+        .ok_or("snapshot entry is missing")?;
+    if entry.mode & 0o170000 == 0o100000 {
+        let path = checked_space_path(root, relative)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = options.open(path).map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err("snapshot path is not a regular file".to_string());
+        }
+        // No hint path: libgit2 otherwise applies clean filters even to its
+        // create-from-disk API when the file happens to be in the worktree.
+        let mut writer = repo.blob_writer(None).map_err(|error| error.to_string())?;
+        std::io::copy(&mut file, &mut writer).map_err(|error| error.to_string())?;
+        entry.id = writer.commit().map_err(|error| error.to_string())?;
+        index.add(&entry).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn create_migration_backup(repo: &Repository, root: &Path) -> Result<MigrationBackup, String> {
     let original_index = std::fs::read(repo.path().join("index")).ok();
-    let mut index = repo.index().map_err(|error| error.to_string())?;
+    // libgit2 caches the index per repository handle. Keep the scratch index
+    // off the caller's handle, or later status queries report ignored backup
+    // files as staged even though the on-disk index was never written.
+    let snapshot_repo = Repository::open(root).map_err(|error| error.to_string())?;
+    let mut index = snapshot_repo.index().map_err(|error| error.to_string())?;
     index.clear().map_err(|error| error.to_string())?;
     let mut directories = Vec::new();
     for entry in walkdir::WalkDir::new(root)
@@ -1863,9 +2585,7 @@ fn create_migration_backup(repo: &Repository, root: &Path) -> Result<MigrationBa
         if entry.file_type().is_dir() {
             directories.push(relative.to_path_buf());
         } else if entry.file_type().is_file() || entry.file_type().is_symlink() {
-            index
-                .add_path(relative)
-                .map_err(|error| error.to_string())?;
+            add_worktree_bytes_to_index(repo, &mut index, root, relative)?;
         }
     }
     let tree_id = index.write_tree().map_err(|error| error.to_string())?;
@@ -1907,7 +2627,8 @@ fn rollback_migration(
             CheckoutBuilder::new()
                 .force()
                 .remove_untracked(true)
-                .remove_ignored(true),
+                .remove_ignored(true)
+                .disable_filters(true),
         ),
     )
     .map_err(|error| error.to_string())?;
@@ -1967,11 +2688,12 @@ fn commit_okf_migration(repo: &Repository) -> Result<(), String> {
     let tree = repo.find_tree(tree_id).map_err(|error| error.to_string())?;
     let signature =
         Signature::now("CoWiki Migration", "migration@cowiki.app").map_err(|e| e.to_string())?;
+    let commit_message = format!("Migrate Space to OKF v{}", okf::OKF_VERSION);
     repo.commit(
         Some("HEAD"),
         &signature,
         &signature,
-        "Migrate Space to OKF v0.1",
+        &commit_message,
         &tree,
         &[&parent],
     )
@@ -2115,6 +2837,19 @@ fn text_file_diff(
     }
 }
 
+/// libgit2 on Windows rejects paths longer than MAX_PATH. Tell the person what
+/// to do instead of surfacing the raw `class=Filesystem` error.
+fn git_repository_error(error: git2::Error) -> String {
+    let text = error.to_string();
+    if text.contains("path too long") {
+        return "The Space folder path is too long for the embedded Git library. \
+                Windows keeps Git paths under 260 characters; move the Space to a shorter path \
+                and try again."
+            .to_string();
+    }
+    format!("cannot initialize local Git repository: {text}")
+}
+
 fn validate_slug(value: &str) -> Result<(), String> {
     if value.is_empty()
         || !value
@@ -2202,7 +2937,14 @@ fn source_hash_matches(
             == Some(expected_hash)
             && frontmatter_field(&existing, "source_url").as_deref() == expected_url
             && extraction_hash.is_none_or(|hash| {
-                frontmatter_field(&existing, "source_extraction_hash").as_deref() == Some(hash)
+                match frontmatter_field(&existing, "source_extraction_hash") {
+                    Some(stored) => stored == hash,
+                    // Pre-report Sources have only the original file hash.
+                    // Reuse them only when their Markdown still matches exactly.
+                    None => okf::split_frontmatter(&existing).is_ok_and(|(header, body)| {
+                        header.is_some() && sha256_bytes(body.trim().as_bytes()) == hash
+                    }),
+                }
             })
     })
 }
@@ -2229,6 +2971,26 @@ fn source_display_title(path: &Path, fallback: &str) -> String {
     okf::display_metadata(&content)
         .0
         .unwrap_or_else(|| fallback.to_string())
+}
+
+fn collect_recent_pages(root: &Path, tree: &[PageMeta], out: &mut Vec<RecentPage>) {
+    for page in tree {
+        if page.kind == "folder" {
+            collect_recent_pages(root, &page.children, out);
+            continue;
+        }
+        let modified = std::fs::metadata(root.join(&page.path))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        if let Some(modified) = modified {
+            out.push(RecentPage {
+                path: page.path.clone(),
+                title: page.title.clone(),
+                modified_at: modified.as_secs() as i64,
+            });
+        }
+    }
 }
 
 fn read_page_tree(root: &Path, current: &Path) -> Result<Vec<PageMeta>, String> {
@@ -2260,6 +3022,17 @@ fn read_page_tree(root: &Path, current: &Path) -> Result<Vec<PageMeta>, String> 
                 branch: "local".into(),
                 kind: "folder".into(),
                 children: read_page_tree(root, &path)?,
+            });
+        } else if crate::html_assets::is_html(&path) {
+            let relative = normalize_path(relative);
+            result.push(PageMeta {
+                slug: relative.clone(),
+                path: relative,
+                title: name,
+                summary: String::new(),
+                branch: "local".into(),
+                kind: "page".into(),
+                children: vec![],
             });
         } else if DocumentKind::from_path(&path) == DocumentKind::Concept {
             let body = std::fs::read_to_string(&path).unwrap_or_default();
@@ -2337,6 +3110,118 @@ fn normalize_path(path: &Path) -> String {
         .join("/")
 }
 
+fn page_provenance(repo: &Repository, relative: &Path) -> Result<Option<PageProvenance>, String> {
+    let Some(commit) = last_commit_for_path(repo, relative)? else {
+        return Ok(None);
+    };
+    let message = commit.message().unwrap_or_default();
+    let author = commit.author().name().unwrap_or("Unknown").to_string();
+    Ok(Some(PageProvenance {
+        commit: Some(CommitProvenance {
+            oid: commit.id().to_string(),
+            summary: commit.summary().unwrap_or("Update Space").to_string(),
+            author,
+            committed_at: commit.time().seconds(),
+        }),
+        agents: agent_provenance_from_message(message),
+    }))
+}
+
+fn last_commit_for_path<'repo>(
+    repo: &'repo Repository,
+    relative: &Path,
+) -> Result<Option<git2::Commit<'repo>>, String> {
+    let mut walk = repo.revwalk().map_err(|error| error.to_string())?;
+    if walk.push_head().is_err() {
+        return Ok(None);
+    }
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .map_err(|error| error.to_string())?;
+    for oid in walk {
+        let commit = repo
+            .find_commit(oid.map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        let current = tree_blob_oid(&commit.tree().map_err(|error| error.to_string())?, relative);
+        if current.is_none() {
+            continue;
+        }
+        let previous = if commit.parent_count() == 0 {
+            None
+        } else {
+            let parent = commit.parent(0).map_err(|error| error.to_string())?;
+            tree_blob_oid(&parent.tree().map_err(|error| error.to_string())?, relative)
+        };
+        if current != previous {
+            return Ok(Some(commit));
+        }
+    }
+    Ok(None)
+}
+
+fn tree_blob_oid(tree: &git2::Tree<'_>, relative: &Path) -> Option<Oid> {
+    tree.get_path(relative)
+        .ok()
+        .filter(|entry| entry.kind() == Some(git2::ObjectType::Blob))
+        .map(|entry| entry.id())
+}
+
+fn commit_message_with_agent_trailers(message: &str, agents: &[AgentProvenance]) -> String {
+    if agents.is_empty() {
+        return message.to_string();
+    }
+    let mut result = message.trim_end().to_string();
+    result.push_str("\n\n");
+    for agent in agents {
+        result.push_str(&format!(
+            "CoWiki-Agent: {}\nCoWiki-Agent-Change: {}\nCoWiki-Agent-Task: {}\n",
+            trailer_value(&agent.name),
+            trailer_value(&agent.change_id),
+            trailer_value(&agent.task),
+        ));
+    }
+    result
+}
+
+fn agent_provenance_from_message(message: &str) -> Vec<AgentProvenance> {
+    let lines = message.lines().collect::<Vec<_>>();
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let Some(name) = lines[index].strip_prefix("CoWiki-Agent: ") else {
+            index += 1;
+            continue;
+        };
+        let change_id = lines
+            .get(index + 1)
+            .and_then(|line| line.strip_prefix("CoWiki-Agent-Change: "));
+        let task = lines
+            .get(index + 2)
+            .and_then(|line| line.strip_prefix("CoWiki-Agent-Task: "));
+        if let (Some(change_id), Some(task)) = (change_id, task) {
+            result.push(AgentProvenance {
+                name: name.to_string(),
+                change_id: change_id.to_string(),
+                task: task.to_string(),
+            });
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    result
+}
+
+fn trailer_value(value: &str) -> String {
+    value
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(160)
+        .collect()
+}
+
 /// Reads one flat `key: value` frontmatter field, unquoting it the same
 /// way `markdown_title` unquotes `title`. Only used to compare a Source
 /// document's recorded `source_hash` against a re-import's — not a
@@ -2360,6 +3245,48 @@ fn frontmatter_field(body: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A page's `title` property usually mirrors its file name (Obsidian has no
+/// separate title; imports and new pages copy the name). When it still does,
+/// renaming the file renames the title too, so the tree shows the new name.
+fn retitle_renamed_page(from: &Path, to: &Path) -> Result<(), String> {
+    let stem = |path: &Path| {
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string()
+    };
+    let (old_name, new_name) = (stem(from), stem(to));
+    if old_name == new_name {
+        return Ok(());
+    }
+    let Ok(body) = std::fs::read_to_string(to) else {
+        return Ok(());
+    };
+    let Some(rest) = body.strip_prefix("---\n") else {
+        return Ok(());
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Ok(());
+    };
+    let mut changed = false;
+    let frontmatter = rest[..end]
+        .lines()
+        .map(|line| match line.strip_prefix("title:") {
+            Some(value) if value.trim().trim_matches(['"', '\'']) == old_name => {
+                changed = true;
+                format!("title: {}", yaml_string(&new_name))
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !changed {
+        return Ok(());
+    }
+    let updated = format!("---\n{frontmatter}{}", &rest[end..]);
+    std::fs::write(to, updated).map_err(|error| error.to_string())
 }
 
 pub(crate) fn markdown_title(body: &str) -> Option<String> {
@@ -2386,13 +3313,169 @@ pub(crate) fn markdown_title(body: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloudLink, LocalEngine};
+    #[test]
+    fn html_files_are_visible_and_read_without_markdown_conversion() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = super::LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("space");
+        std::fs::create_dir_all(folder.join("paper/assets")).unwrap();
+        let original = "<!doctype html><title>Paper</title><h1>HTML paper</h1>";
+        std::fs::write(folder.join("paper/index.html"), original).unwrap();
+        engine.add_space("Demo", "demo", &folder).unwrap();
+        let tree = engine.list_pages("demo").unwrap();
+        let paper = tree.iter().find(|p| p.path == "paper").unwrap();
+        assert!(paper.children.iter().any(|p| p.path == "paper/index.html"));
+        let page = engine.get_page("demo", "paper/index.html").unwrap();
+        assert_eq!(page.body, original);
+        assert_eq!(page.meta.path, "paper/index.html");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("paper/index.html")).unwrap(),
+            original
+        );
+        assert!(engine.get_page("demo", "../index.html").is_err());
+    }
+
+    #[test]
+    fn recent_pages_list_the_newest_files_first_inside_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = super::LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("space");
+        std::fs::create_dir_all(folder.join("notes")).unwrap();
+        std::fs::write(folder.join("Old.md"), "# Old\n").unwrap();
+        std::fs::write(folder.join("notes/New.md"), "# New\n").unwrap();
+        engine.add_space("Demo", "demo", &folder).unwrap();
+        let old = std::fs::File::options()
+            .write(true)
+            .open(folder.join("Old.md"))
+            .unwrap();
+        old.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+
+        let recent = engine.recent_pages("demo", 10).unwrap();
+        let paths: Vec<_> = recent.iter().map(|page| page.path.as_str()).collect();
+        assert_eq!(paths.first(), Some(&"notes/New.md"));
+        assert!(paths.contains(&"Old.md"));
+        assert!(recent.iter().all(|page| page.modified_at > 0));
+        assert_eq!(engine.recent_pages("demo", 1).unwrap().len(), 1);
+    }
+    use super::{CloudLink, LocalEngine, NOT_FOUND_ERROR};
     use git2::Repository;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::Path;
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn unicode_space_paths_survive_review_background_merge_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = temp.path().join("用户资料 & metadata");
+        let folder = temp.path().join("知识库 & Space (1)");
+        std::fs::create_dir_all(&folder).unwrap();
+        let engine = LocalEngine::open(&metadata).unwrap();
+        let space = engine
+            .add_space("知识库", "unicode-space", &folder)
+            .unwrap();
+        engine
+            .write_page(
+                &space.slug,
+                "中文笔记",
+                "# 中文笔记\n\nPortable evidence.\n",
+            )
+            .unwrap();
+        engine
+            .rename_path(&space.slug, "中文笔记.md", "分类/中文 笔记.md")
+            .unwrap();
+        assert_eq!(
+            engine.search_pages(&space.slug, "portable", 10).unwrap()[0].path,
+            "分类/中文 笔记.md"
+        );
+        engine.submit(&space.slug, &[]).unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        std::fs::write(
+            change.worktree_path.join("分类/中文 笔记.md"),
+            "# 中文笔记\n\nMerged evidence.\n",
+        )
+        .unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        engine.merge_agent_change(&space.slug, &change.id).unwrap();
+        assert!(std::fs::read_to_string(folder.join("分类/中文 笔记.md"))
+            .unwrap()
+            .contains("Merged evidence"));
+        drop(engine);
+        let reopened = LocalEngine::open(&metadata).unwrap();
+        assert_eq!(
+            reopened.find_space(&space.slug).unwrap().local_path,
+            folder.canonicalize().unwrap()
+        );
+        assert_eq!(
+            reopened.search_pages(&space.slug, "merged", 10).unwrap()[0].path,
+            "分类/中文 笔记.md"
+        );
+        reopened
+            .delete_path(&space.slug, "分类/中文 笔记.md")
+            .unwrap();
+        assert!(!folder.join("分类/中文 笔记.md").exists());
+    }
+
+    #[test]
+    fn missing_pages_report_the_stable_not_found_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = temp.path().join("metadata");
+        let folder = temp.path().join("space");
+        std::fs::create_dir_all(&folder).unwrap();
+        let engine = LocalEngine::open(&metadata).unwrap();
+        let space = engine.add_space("Space", "space", &folder).unwrap();
+        assert_eq!(
+            engine.get_page(&space.slug, "missing").unwrap_err(),
+            NOT_FOUND_ERROR
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_and_unc_paths_cannot_be_used_as_relative_content_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in [
+            r"C:\outside.md",
+            r"C:outside.md",
+            r"\\server\share\outside.md",
+            r"..\outside.md",
+            r"\outside.md",
+        ] {
+            assert!(super::ui_path(temp.path(), path).is_err(), "{path}");
+            assert!(super::safe_repo_path(path).is_err(), "{path}");
+        }
+        assert_eq!(
+            super::normalize_path(std::path::Path::new(r"分类\中文 笔记.md")),
+            "分类/中文 笔记.md"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_space_paths_report_a_clear_windows_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut folder = temp.path().to_path_buf();
+        for index in 0..15 {
+            folder = folder.join(format!("segment-{index:02}-padding"));
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(
+            folder.as_os_str().len() > 260,
+            "the fixture must exceed MAX_PATH: {}",
+            folder.display()
+        );
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let error = engine
+            .add_space("长路径", "long-path", &folder)
+            .expect_err("libgit2 rejects paths past MAX_PATH on Windows");
+        assert!(
+            error.contains("too long") && error.contains("shorter path"),
+            "the limit must be explained to the person: {error}"
+        );
+    }
 
     #[test]
     fn fresh_local_engine_waits_for_a_folder() {
@@ -3538,6 +4621,10 @@ mod tests {
         std::fs::create_dir_all(folder.join("sources")).unwrap();
         std::fs::write(folder.join("sources/raw.md"), [0xff, 0x00, 0xfe]).unwrap();
         let repo = git2::Repository::init(&folder).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new(".gitignore")).unwrap();
         index.add_path(std::path::Path::new("index.md")).unwrap();
@@ -3578,6 +4665,12 @@ mod tests {
         let malformed = "---\nokf_version: \"0.1\"\n---\n\n# Knowledge\n\n<!-- cowiki:generated-index:start -->\n";
         std::fs::write(folder.join("index.md"), malformed).unwrap();
 
+        git2::Repository::init(&folder)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
         assert!(engine.add_space("Knowledge", "knowledge", &folder).is_err());
         assert_eq!(
             std::fs::read_to_string(folder.join("sources/raw.md")).unwrap(),
@@ -3673,6 +4766,121 @@ mod tests {
     }
 
     #[test]
+    fn working_diff_refreshes_an_external_draft_without_storing_ignored_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let repo = Repository::open(&folder).unwrap();
+        std::fs::write(repo.path().join("info/exclude"), "*.bin\n").unwrap();
+
+        // Deterministic high-entropy bytes, like an already compressed attachment.
+        let mut state = 42_u32;
+        let mut attachment = Vec::new();
+        for _ in 0..1_048_576 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            attachment.extend_from_slice(&state.to_le_bytes());
+        }
+        std::fs::write(folder.join("recording.bin"), &attachment).unwrap();
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, &attachment).unwrap();
+        let odb = repo.odb().unwrap();
+        assert!(!odb.exists(blob));
+        let draft = "---\ntype: Note\n---\n\n# External draft\n";
+        std::fs::create_dir(folder.join("outside")).unwrap();
+        std::fs::write(folder.join("outside/draft.md"), draft).unwrap();
+        assert!(repo
+            .status_should_ignore(std::path::Path::new("recording.bin"))
+            .unwrap());
+        let object_bytes = || -> u64 {
+            walkdir::WalkDir::new(repo.path().join("objects"))
+                .into_iter()
+                .map(Result::unwrap)
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| entry.metadata().unwrap().len())
+                .sum()
+        };
+        let before = object_bytes();
+        let mut displayed_ignored = false;
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let diffs = engine.working_diff(&space.slug).unwrap();
+            eprintln!(
+                "review {:?}, object growth {} bytes, ignored blob {}",
+                start.elapsed(),
+                object_bytes() - before,
+                odb.exists(blob)
+            );
+            assert!(diffs.iter().any(|diff| diff.path == "outside/draft.md"
+                && diff.new_content.as_deref() == Some(draft)));
+            assert!(diffs.iter().any(|diff| diff.path == "outside/index.md"
+                && diff.new_content.as_deref().unwrap().contains("draft.md")));
+            displayed_ignored |= diffs.iter().any(|diff| diff.path == "recording.bin");
+        }
+        assert!(
+            !odb.exists(blob),
+            "draft review wrote the ignored attachment into Git"
+        );
+        assert!(!displayed_ignored);
+        assert_eq!(object_bytes(), before);
+    }
+
+    #[test]
+    fn failed_review_index_refresh_preserves_existing_and_missing_listings() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let root_index =
+            "---\nokf_version: '0.1'\n---\n\n# Notes\n<!-- cowiki:generated-index:start -->\n";
+        std::fs::write(folder.join("index.md"), root_index).unwrap();
+        std::fs::create_dir_all(folder.join("existing/new")).unwrap();
+        let existing = "# Existing listing with my edits\n";
+        std::fs::write(folder.join("existing/index.md"), existing).unwrap();
+        let draft = "---\ntype: Note\n---\n\nDraft.\n";
+        std::fs::write(folder.join("existing/new/draft.md"), draft).unwrap();
+        let index = std::fs::read(folder.join(".git/index")).unwrap();
+
+        let error = engine.working_diff(&space.slug).unwrap_err();
+        assert!(error.contains("no closing marker"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("index.md")).unwrap(),
+            root_index
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("existing/index.md")).unwrap(),
+            existing
+        );
+        assert!(!folder.join("existing/new/index.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("existing/new/draft.md")).unwrap(),
+            draft
+        );
+        assert_eq!(std::fs::read(folder.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn review_of_a_legacy_draft_keeps_backup_files_out_of_the_diff() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let repo = Repository::open(&folder).unwrap();
+        std::fs::write(repo.path().join("info/exclude"), "private.bin\n").unwrap();
+        std::fs::write(folder.join("private.bin"), [0xfe, 0xff]).unwrap();
+        std::fs::write(folder.join("legacy.md"), "# Legacy\n").unwrap();
+
+        let diffs = engine.working_diff(&space.slug).unwrap();
+        assert!(diffs.iter().any(|diff| diff.path == "legacy.md"
+            && diff.new_content.as_deref().unwrap().contains("type: Note")));
+        assert!(!diffs.iter().any(|diff| diff.path == "private.bin"));
+    }
+
+    #[test]
     fn working_diff_exposes_local_changes_for_review() {
         let temp = tempfile::tempdir().unwrap();
         let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
@@ -3707,6 +4915,21 @@ mod tests {
         let folder = temp.path().join("notes");
         std::fs::create_dir_all(&folder).unwrap();
         let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        Repository::open(&folder)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        let crlf = "---\r\ntype: Note\r\n---\r\n\r\nKeep CRLF.\r\n";
+        std::fs::write(folder.join("crlf.md"), crlf).unwrap();
+        engine
+            .submit(&space.slug, &["crlf.md".to_string()])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("crlf.md")).unwrap(),
+            crlf
+        );
         std::fs::write(folder.join("draft.md"), "# Draft at dispatch\n").unwrap();
         let index_before = std::fs::read(folder.join(".git/index")).unwrap();
 
@@ -3727,6 +4950,10 @@ mod tests {
             std::fs::read_to_string(change.worktree_path.join("draft.md")).unwrap(),
             "# Draft at dispatch\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(change.worktree_path.join("crlf.md")).unwrap(),
+            crlf
+        );
         std::fs::write(
             change.worktree_path.join("agent.md"),
             "# Background result\n",
@@ -3745,6 +4972,96 @@ mod tests {
             .unwrap();
         assert!(diff.old_content.is_none());
         assert_eq!(diff.new_content.as_deref(), Some("# Background result\n"));
+    }
+
+    #[test]
+    fn merged_agent_identity_and_commit_are_portable_page_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let change = engine
+            .create_agent_change_with_identity(&space.slug, "Organize interview", "Codex")
+            .unwrap();
+        std::fs::write(
+            change.worktree_path.join("interview.md"),
+            "---\ntype: Note\nsources:\n  - .cowiki/sources/interview.md\n---\n\n# Interview\n",
+        )
+        .unwrap();
+
+        engine.merge_agent_change(&space.slug, &change.id).unwrap();
+        engine.submit(&space.slug, &[]).unwrap();
+
+        let page = engine.get_page(&space.slug, "interview").unwrap();
+        let provenance = page.provenance.expect("page provenance");
+        let commit = provenance.commit.expect("last page commit");
+        assert_eq!(commit.oid.len(), 40);
+        assert_eq!(commit.summary, "Update local Space");
+        assert_eq!(provenance.agents.len(), 1);
+        assert_eq!(provenance.agents[0].name, "Codex");
+        assert_eq!(provenance.agents[0].change_id, change.id);
+        assert_eq!(provenance.agents[0].task, "Organize interview");
+
+        let repo = Repository::open(&folder).unwrap();
+        let message = repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .message()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("CoWiki-Agent: Codex"));
+        assert!(message.contains(&format!("CoWiki-Agent-Change: {}", change.id)));
+        assert!(message.contains("CoWiki-Agent-Task: Organize interview"));
+        drop(repo);
+
+        let clone_path = temp.path().join("clone");
+        Repository::clone(folder.to_str().unwrap(), &clone_path).unwrap();
+        let clone_engine = LocalEngine::open(&temp.path().join("clone-metadata")).unwrap();
+        let cloned_space = clone_engine
+            .add_space("Cloned Notes", "cloned-notes", &clone_path)
+            .unwrap();
+        let cloned = clone_engine
+            .get_page(&cloned_space.slug, "interview")
+            .unwrap()
+            .provenance
+            .unwrap();
+        assert_eq!(cloned.commit.unwrap().oid, commit.oid);
+        assert_eq!(cloned.agents[0].name, "Codex");
+        assert_eq!(cloned.agents[0].task, "Organize interview");
+    }
+
+    #[test]
+    fn keeping_reviewed_agent_change_preserves_agent_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let change = engine
+            .create_agent_change_with_identity(&space.slug, "Compile notes", "Claude")
+            .unwrap();
+        std::fs::write(
+            change.worktree_path.join("compiled.md"),
+            "---\ntype: Note\n---\n\n# Compiled\n",
+        )
+        .unwrap();
+
+        engine.merge_agent_change(&space.slug, &change.id).unwrap();
+        let reviewed = engine.working_diff(&space.slug).unwrap();
+        engine.keep_working_diff(&space.slug, &reviewed).unwrap();
+
+        let provenance = engine
+            .get_page(&space.slug, "compiled")
+            .unwrap()
+            .provenance
+            .expect("page provenance");
+        assert_eq!(provenance.agents.len(), 1);
+        assert_eq!(provenance.agents[0].name, "Claude");
+        assert_eq!(provenance.agents[0].change_id, change.id);
+        assert_eq!(provenance.agents[0].task, "Compile notes");
     }
 
     #[test]
@@ -4703,6 +6020,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_file_sources_are_reused_only_when_extracted_text_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("space");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Knowledge", "knowledge", &folder).unwrap();
+        let dir = folder.join(".cowiki/sources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = temp.path().join("notes.md");
+        let paths = [path.to_string_lossy().into_owned()];
+        for (text, collides) in [("First", false), ("Second", true)] {
+            let hash = super::sha256_bytes(text.as_bytes());
+            let name = if collides {
+                format!("notes-{}.md", &hash[..8])
+            } else {
+                "notes.md".into()
+            };
+            let legacy = format!(
+                "---\ntype: Source\nsource_hash: \"{hash}\"\nowner: editor\n---\n\n{text}\n"
+            );
+            std::fs::write(dir.join(&name), &legacy).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let result = engine.ingest_files(&space.slug, &paths).unwrap();
+            assert_eq!(result[0].source.as_ref().unwrap().filename, name);
+            assert_eq!(std::fs::read_to_string(dir.join(&name)).unwrap(), legacy);
+        }
+        let first = dir.join("notes.md");
+        let annotated = format!(
+            "{}\nEditor notes\n",
+            std::fs::read_to_string(&first).unwrap()
+        );
+        std::fs::write(&first, &annotated).unwrap();
+        std::fs::write(&path, "First").unwrap();
+        let result = engine.ingest_files(&space.slug, &paths).unwrap();
+        assert_ne!(result[0].source.as_ref().unwrap().filename, "notes.md");
+        assert_eq!(std::fs::read_to_string(first).unwrap(), annotated);
+    }
+
+    #[test]
     fn improved_extraction_preserves_old_annotations_and_reimports_idempotently() {
         let temp = tempfile::tempdir().unwrap();
         let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
@@ -5203,7 +6559,7 @@ mod tests {
         let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
         let folder = temp.path().join("future");
         std::fs::create_dir_all(&folder).unwrap();
-        let index = "---\nokf_version: \"0.2\"\n---\n\n# Future\n";
+        let index = "---\nokf_version: \"0.4\"\n---\n\n# Future\n";
         let page = "---\ntype: Future\n---\n\nUnchanged.\n";
         std::fs::write(folder.join("index.md"), index).unwrap();
         std::fs::write(folder.join("page.md"), page).unwrap();
@@ -5227,6 +6583,831 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(folder.join("page.md")).unwrap(),
             page
+        );
+    }
+
+    #[test]
+    fn automatic_checkpoints_wait_for_the_draft_to_settle() {
+        use super::{AUTO_CHECKPOINT_LABEL, QUIT_CHECKPOINT_LABEL};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let settle = Duration::from_secs(300);
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let checkpoints = || engine.history(&space.slug).unwrap().checkpoints;
+        let existing = checkpoints().len();
+
+        // Nothing changed: nothing to save.
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(0))
+            .unwrap()
+            .is_none());
+        engine
+            .write_page(&space.slug, "idea", "# Idea\n\nFirst\n")
+            .unwrap();
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(10))
+            .unwrap()
+            .is_none());
+        // Still editing: each change restarts the wait.
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(200))
+            .unwrap()
+            .is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        engine
+            .write_page(&space.slug, "idea", "# Idea\n\nSecond\n")
+            .unwrap();
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(320))
+            .unwrap()
+            .is_none());
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(500))
+            .unwrap()
+            .is_none());
+        // Five quiet minutes after the last change: one checkpoint.
+        let saved = engine
+            .auto_checkpoint_at(&space.slug, settle, at(620))
+            .unwrap()
+            .expect("checkpoint after the draft settled");
+        assert_eq!(saved.name, AUTO_CHECKPOINT_LABEL);
+        assert_eq!(checkpoints().len(), existing + 1);
+        assert_eq!(
+            engine
+                .history(&space.slug)
+                .unwrap()
+                .current_draft
+                .changed_files,
+            0
+        );
+        // No new changes: no duplicate, even much later or after a restart.
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, at(2000))
+            .unwrap()
+            .is_none());
+        let restarted = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        assert!(restarted
+            .auto_checkpoint_at(&space.slug, settle, at(0))
+            .unwrap()
+            .is_none());
+        assert!(restarted
+            .auto_checkpoint_at(&space.slug, settle, at(400))
+            .unwrap()
+            .is_none());
+        assert!(restarted.checkpoint_unsaved_drafts().is_empty());
+        assert_eq!(checkpoints().len(), existing + 1);
+
+        // Quitting saves whatever has not settled yet, unless turned off.
+        engine
+            .write_page(&space.slug, "idea", "# Idea\n\nThird\n")
+            .unwrap();
+        engine.set_auto_checkpoint(false);
+        assert!(engine.checkpoint_unsaved_drafts().is_empty());
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, Duration::ZERO, at(3000))
+            .unwrap()
+            .is_none());
+        engine.set_auto_checkpoint(true);
+        assert_eq!(engine.checkpoint_unsaved_drafts(), vec![space.slug.clone()]);
+        assert_eq!(checkpoints()[0].name, QUIT_CHECKPOINT_LABEL);
+        assert_eq!(checkpoints().len(), existing + 2);
+    }
+
+    #[test]
+    fn importing_a_vault_again_never_copies_over_the_imported_space() {
+        let vault = tempfile::tempdir().unwrap();
+        std::fs::write(vault.path().join("Note.md"), "# Note\n\nOriginal\n").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&work.path().join("metadata")).unwrap();
+        let config = serde_json::json!({});
+        let destination = work.path().join("Vault (CoWiki)");
+        engine
+            .import_obsidian_vault("Vault", "vault", vault.path(), &destination, &config, "")
+            .unwrap();
+        std::fs::write(destination.join("Note.md"), "# Note\n\nEdited in CoWiki\n").unwrap();
+
+        // Same vault, same folder, new Space name: refused before any write.
+        let error = engine
+            .import_obsidian_vault(
+                "Vault 2",
+                "vault-2",
+                vault.path(),
+                &destination,
+                &config,
+                "",
+            )
+            .unwrap_err();
+        assert!(error.contains("already imported"), "{error}");
+        assert!(std::fs::read_to_string(destination.join("Note.md"))
+            .unwrap()
+            .contains("Edited in CoWiki"));
+        assert_eq!(engine.list_spaces().unwrap().len(), 1);
+
+        // A finished copy that never became a Space resumes without copying again.
+        let second = work.path().join("Second");
+        crate::obsidian::copy_vault(vault.path(), &second).unwrap();
+        std::fs::write(second.join("Note.md"), "# Note\n\nKept\n").unwrap();
+        let space = engine
+            .import_obsidian_vault(
+                "Second",
+                "second",
+                vault.path(),
+                &second,
+                &config,
+                "# Report\n",
+            )
+            .unwrap();
+        assert_eq!(space.slug, "second");
+        assert!(std::fs::read_to_string(second.join("Note.md"))
+            .unwrap()
+            .contains("Kept"));
+    }
+
+    #[test]
+    fn obsidian_name_links_resolve_for_backlinks_diagnostics_and_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("vault");
+        std::fs::create_dir_all(folder.join("Resources/Papers")).unwrap();
+        std::fs::create_dir_all(folder.join("Projects/assets")).unwrap();
+        std::fs::write(
+            folder.join("Resources/Papers/Attention.md"),
+            "# Attention\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("Projects/assets/figure.png"),
+            [0x89, b'P', b'N', b'G'],
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("Projects/Plan.md"),
+            "# Plan\n\nRead [[attention|the paper]] and [[Attention#Results]].\n\n![[figure.png]] [[Nowhere]]\n",
+        )
+        .unwrap();
+        let space = engine.add_space("Vault", "vault", &folder).unwrap();
+
+        let backlinks = engine
+            .list_backlinks(&space.slug, "Resources/Papers/Attention.md")
+            .unwrap();
+        assert_eq!(
+            backlinks
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Projects/Plan.md"]
+        );
+        let broken = engine.list_broken_links(&space.slug).unwrap();
+        assert_eq!(
+            broken
+                .iter()
+                .map(|link| link.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Nowhere.md"]
+        );
+
+        let updated = engine
+            .rename_path(
+                &space.slug,
+                "Resources/Papers/Attention.md",
+                "Resources/Papers/Attention Is All You Need.md",
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let renamed =
+            std::fs::read_to_string(folder.join("Resources/Papers/Attention Is All You Need.md"))
+                .unwrap();
+        assert!(
+            renamed.contains("title: \"Attention Is All You Need\""),
+            "{renamed}"
+        );
+        let plan = std::fs::read_to_string(folder.join("Projects/Plan.md")).unwrap();
+        assert!(plan.contains(
+            "[[Attention Is All You Need|the paper]] and [[Attention Is All You Need#Results]]"
+        ));
+        assert_eq!(
+            engine
+                .list_backlinks(&space.slug, "Resources/Papers/Attention Is All You Need.md")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Regression run against a real Obsidian vault. It imports a copy and
+    /// exercises listing, search, tasks, attachments and saving; the vault is
+    /// only read. Run with:
+    /// `COWIKI_REAL_VAULT=/path/to/vault cargo test --lib real_obsidian_vault -- --ignored --nocapture`
+    fn git_object_bytes(root: &std::path::Path) -> u64 {
+        walkdir::WalkDir::new(root.join(".git/objects"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
+    #[test]
+    #[ignore = "needs COWIKI_REAL_VAULT"]
+    fn real_obsidian_vault_round_trip() {
+        use std::time::Instant;
+        let Ok(vault) = std::env::var("COWIKI_REAL_VAULT") else {
+            eprintln!("COWIKI_REAL_VAULT is not set; skipping");
+            return;
+        };
+        let vault = std::path::PathBuf::from(vault);
+        let fingerprint = |root: &std::path::Path| {
+            let mut files = 0usize;
+            let mut bytes = 0u64;
+            let mut newest = std::time::SystemTime::UNIX_EPOCH;
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                    let meta = entry.metadata().unwrap();
+                    if meta.is_dir() {
+                        stack.push(entry.path());
+                    } else {
+                        files += 1;
+                        bytes += meta.len();
+                        newest = newest.max(meta.modified().unwrap());
+                    }
+                }
+            }
+            (files, bytes, newest)
+        };
+        let before = fingerprint(&vault);
+
+        let work = std::env::var("COWIKI_REAL_VAULT_WORKDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("cowiki-real-vault"));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let engine = LocalEngine::open(&work.join("metadata")).unwrap();
+
+        let started = Instant::now();
+        let report = crate::obsidian::scan_vault(&vault).unwrap();
+        eprintln!(
+            "scan: {:?} — {} notes, {} attachments, {} wikilinks ({} unresolved), {} tasks, {} duplicate names",
+            started.elapsed(),
+            report.markdown_files,
+            report.attachment_files,
+            report.wikilinks,
+            report.unresolved_links,
+            report.task_lines,
+            report.duplicate_name_count
+        );
+
+        let started = Instant::now();
+        let destination = work.join("vault-copy");
+        let space = engine
+            .import_obsidian_vault(
+                "Real vault",
+                "real-vault",
+                &vault,
+                &destination,
+                &serde_json::json!({ "features": { "modules": { "journal": true, "tasks": true } } }),
+                "---\ntype: Note\ntitle: \"CoWiki Import Report\"\n---\n\n# Report\n",
+            )
+            .unwrap();
+        eprintln!(
+            "import (copy + commit + OKF + index): {:?}",
+            started.elapsed()
+        );
+        let git_bytes: u64 = walkdir::WalkDir::new(destination.join(".git"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum();
+        eprintln!(
+            "git history: {} MB ({} large files, {} MB, kept out)",
+            git_bytes / 1_048_576,
+            report.large_files,
+            report.large_file_bytes / 1_048_576
+        );
+        let repo = Repository::open(&destination).unwrap();
+        let mut status = git2::StatusOptions::new();
+        status.include_untracked(true).recurse_untracked_dirs(true);
+        assert!(
+            repo.statuses(Some(&mut status)).unwrap().is_empty(),
+            "an imported copy starts with no drafts"
+        );
+
+        let started = Instant::now();
+        let tree = engine.list_pages(&space.slug).unwrap();
+        eprintln!(
+            "list_pages: {:?} ({} top-level entries)",
+            started.elapsed(),
+            tree.len()
+        );
+
+        let started = Instant::now();
+        let hits = engine.search(&space.slug, "agent", 20).unwrap();
+        eprintln!(
+            "search: {:?} ({} hits)",
+            started.elapsed(),
+            hits.keyword.len()
+        );
+        assert!(!hits.keyword.is_empty());
+
+        let started = Instant::now();
+        let sources = engine.task_sources(&space.slug).unwrap();
+        eprintln!(
+            "task_sources: {:?} ({} files with tasks)",
+            started.elapsed(),
+            sources.len()
+        );
+
+        // Find a note that embeds an image and load that image.
+        let image_embed = |text: &str| -> Option<String> {
+            text.split("![[").skip(1).find_map(|rest| {
+                let target = rest.split([']', '|', '#']).next()?.trim();
+                let lower = target.to_lowercase();
+                [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
+                    .iter()
+                    .any(|extension| lower.ends_with(extension))
+                    .then(|| target.to_string())
+            })
+        };
+        let mut checked_asset = false;
+        for path in &report.markdown_paths {
+            let Ok(text) = std::fs::read_to_string(destination.join(path)) else {
+                continue;
+            };
+            if let Some(target) = image_embed(&text) {
+                let started = Instant::now();
+                let asset = engine.read_asset(&space.slug, path, &target).unwrap();
+                eprintln!(
+                    "read_asset: {:?} ({} from {path}, {} bytes)",
+                    started.elapsed(),
+                    asset.path,
+                    asset.bytes.len()
+                );
+                checked_asset = true;
+                break;
+            }
+        }
+        assert!(checked_asset || report.embeds == 0);
+
+        // Save an existing page twice the way the editor does.
+        let page_path = report
+            .markdown_paths
+            .iter()
+            .find(|path| path.contains('/'))
+            .unwrap()
+            .clone();
+        let concept = page_path.trim_end_matches(".md").to_string();
+        let current = std::fs::read_to_string(destination.join(&page_path)).unwrap();
+        for round in 0..2 {
+            let started = Instant::now();
+            let body = std::fs::read_to_string(destination.join(&page_path)).unwrap();
+            let edited = format!("{body}\n- [ ] regression edit {round}\n");
+            engine
+                .write_page_checked(&space.slug, &concept, &edited, Some(&body), false)
+                .unwrap();
+            eprintln!("save {round}: {:?} ({page_path})", started.elapsed());
+        }
+        assert_ne!(
+            std::fs::read_to_string(destination.join(&page_path)).unwrap(),
+            current
+        );
+        assert!(engine
+            .search(&space.slug, "regression edit", 5)
+            .unwrap()
+            .keyword
+            .iter()
+            .any(|hit| hit.path.ends_with(&page_path)));
+
+        // Costs paid on every page view, every minute, or when History opens.
+        let started = Instant::now();
+        engine.get_page(&space.slug, &concept).unwrap();
+        eprintln!("open page: {:?}", started.elapsed());
+        let started = Instant::now();
+        let backlinks = engine
+            .list_backlinks(&space.slug, &page_path)
+            .unwrap()
+            .len();
+        eprintln!(
+            "backlinks of one page: {:?} ({backlinks})",
+            started.elapsed()
+        );
+        let started = Instant::now();
+        engine.list_backlinks(&space.slug, &page_path).unwrap();
+        eprintln!("backlinks again: {:?}", started.elapsed());
+        let objects_before = git_object_bytes(&destination);
+        let started = Instant::now();
+        let diffs = engine.working_diff(&space.slug).unwrap().len();
+        eprintln!(
+            "working diff (opening the Space): {:?} ({diffs} files)",
+            started.elapsed()
+        );
+        let started = Instant::now();
+        engine.working_diff(&space.slug).unwrap();
+        eprintln!("working diff again: {:?}", started.elapsed());
+        assert!(
+            git_object_bytes(&destination) < objects_before + 50 * 1_048_576,
+            "opening a Space must not copy attachments into .git"
+        );
+        let started = Instant::now();
+        let search_again = engine
+            .search(&space.slug, "agent", 20)
+            .unwrap()
+            .keyword
+            .len();
+        eprintln!(
+            "search again: {:?} ({search_again} hits)",
+            started.elapsed()
+        );
+        let started = Instant::now();
+        let cards = engine.card_sources(&space.slug).unwrap().len();
+        eprintln!("card_sources: {:?} ({cards} files)", started.elapsed());
+        let started = Instant::now();
+        let draft = engine
+            .history(&space.slug)
+            .unwrap()
+            .current_draft
+            .changed_files;
+        eprintln!(
+            "history (draft size): {:?} ({draft} files)",
+            started.elapsed()
+        );
+        let settle = std::time::Duration::from_secs(300);
+        let base = Instant::now();
+        let started = Instant::now();
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, base)
+            .unwrap()
+            .is_none());
+        eprintln!("auto checkpoint check: {:?}", started.elapsed());
+        let started = Instant::now();
+        let saved = engine
+            .auto_checkpoint_at(&space.slug, settle, base + settle)
+            .unwrap();
+        assert!(saved.is_some(), "the settled draft is checkpointed");
+        eprintln!("auto checkpoint save: {:?}", started.elapsed());
+        let started = Instant::now();
+        assert!(engine
+            .auto_checkpoint_at(&space.slug, settle, base + settle * 3)
+            .unwrap()
+            .is_none());
+        eprintln!("auto checkpoint check after save: {:?}", started.elapsed());
+
+        // An edit made outside CoWiki (Obsidian, an Agent, git) is picked up.
+        let outside = destination.join(&page_path);
+        let mut text = std::fs::read_to_string(&outside).unwrap();
+        text.push_str("\nexternal-edit-sentinel\n");
+        std::fs::write(&outside, text).unwrap();
+        assert!(!engine
+            .search(&space.slug, "external-edit-sentinel", 5)
+            .unwrap()
+            .keyword
+            .is_empty());
+
+        // Name-style links resolve: only links Obsidian also cannot resolve
+        // are reported as broken.
+        let started = Instant::now();
+        let broken = engine.list_broken_links(&space.slug).unwrap();
+        eprintln!(
+            "broken links: {} (scan found {} unresolved) in {:?}",
+            broken.len(),
+            report.unresolved_links,
+            started.elapsed()
+        );
+        for link in broken.iter().take(5) {
+            eprintln!("  {} -> {}", link.source_path, link.target);
+        }
+        std::fs::write(
+            work.join("broken-links.txt"),
+            broken
+                .iter()
+                .map(|link| format!("{}\t{}\n", link.source_path, link.target))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        // Rename the most linked-to page and check every link follows it.
+        let target = report
+            .markdown_paths
+            .iter()
+            .filter(|path| !path.ends_with("index.md") && path.contains('/'))
+            .map(|path| {
+                let count = engine.list_backlinks(&space.slug, path).unwrap().len();
+                (count, path.clone())
+            })
+            .max()
+            .unwrap();
+        eprintln!("most linked page: {} ({} backlinks)", target.1, target.0);
+        let renamed = format!(
+            "{}/{} (renamed).md",
+            target.1.rsplit_once('/').unwrap().0,
+            target.1.rsplit('/').next().unwrap().trim_end_matches(".md")
+        );
+        let started = Instant::now();
+        let updated = engine
+            .rename_path(&space.slug, &target.1, &renamed)
+            .unwrap();
+        eprintln!("rename: {:?}, {updated} pages updated", started.elapsed());
+        assert_eq!(
+            engine.list_backlinks(&space.slug, &renamed).unwrap().len(),
+            target.0
+        );
+        assert_eq!(
+            engine.list_broken_links(&space.slug).unwrap().len(),
+            broken.len()
+        );
+
+        // Restart: a fresh engine on the same metadata finds the Space and its index.
+        drop(engine);
+        let reopened = LocalEngine::open(&work.join("metadata")).unwrap();
+        assert!(reopened
+            .list_spaces()
+            .unwrap()
+            .iter()
+            .any(|space| space.slug == "real-vault"));
+        assert!(!reopened
+            .search("real-vault", "external-edit-sentinel", 5)
+            .unwrap()
+            .keyword
+            .is_empty());
+
+        assert_eq!(
+            fingerprint(&vault),
+            before,
+            "the original vault must not change"
+        );
+    }
+
+    #[test]
+    fn merging_agent_change_applies_okf_v03_trust_reset_on_human_verified_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("policy.md"),
+            "---\ntype: Policy\ntitle: Security Policy\nverified: true\ntrust_tier: human_verified\ngenerated: false\nowner: security\n---\n\n# Security Policy\n\nOriginal human-verified guidance.\n",
+        )
+        .unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+
+        let change = engine
+            .create_agent_change_with_identity(&space.slug, "Update security policy", "Codex")
+            .unwrap();
+        std::fs::write(
+            change.worktree_path.join("policy.md"),
+            "---\ntype: Policy\ntitle: Security Policy\nverified: true\ntrust_tier: human_verified\ngenerated: false\nowner: security\n---\n\n# Security Policy\n\nAgent-revised guidance.\n",
+        )
+        .unwrap();
+
+        engine.merge_agent_change(&space.slug, &change.id).unwrap();
+
+        let merged_body = std::fs::read_to_string(folder.join("policy.md")).unwrap();
+        let meta = crate::okf::parse_metadata(&merged_body);
+        assert!(
+            !meta.verified,
+            "agent edit must demote verified: true -> false"
+        );
+        assert_eq!(meta.trust_tier, "agent_draft");
+        assert!(meta.generated);
+        assert!(merged_body.contains("owner: security"));
+        assert!(merged_body.contains("Agent-revised guidance."));
+    }
+
+    #[test]
+    fn engine_hybrid_search_and_validate_okf_work_across_multi_hop_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("kb");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("service.md"),
+            "---\ntype: Architecture\ntitle: Billing Service\nstatus: active\nverified: true\n---\n\n# Billing Service\n\nCharges run through [Ledger Pipeline](ledger.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("ledger.md"),
+            "---\ntype: Architecture\ntitle: Ledger Pipeline\nstatus: active\n---\n\n# Ledger Pipeline\n\nIdempotency keys expire after 24 hours per [[Retention Policy]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("Retention Policy.md"),
+            "---\ntype: Policy\ntitle: Retention Policy\nstatus: active\nverified: true\nstale_after: \"2030-01-01\"\n---\n\n# Retention Policy\n\nAudit records remain immutable for seven years.\n",
+        )
+        .unwrap();
+        let space = engine.add_space("KB", "kb", &folder).unwrap();
+
+        let report = engine
+            .validate_okf(&space.slug, Some("2026-11-22"), true)
+            .unwrap();
+        assert!(report.valid, "expected valid bundle: {report:?}");
+        assert_eq!(report.okf_version.as_deref(), Some("0.3"));
+
+        let bundle = engine
+            .hybrid_search(
+                &space.slug,
+                "How long does Billing Service retain audit records?",
+                &super::HybridSearchOptions {
+                    token_budget: Some(500),
+                    max_hops: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(bundle.status, "ok");
+        assert!(bundle.tokens_used <= 500);
+        let paths: Vec<&str> = bundle
+            .evidence
+            .iter()
+            .map(|item| item.page_path.as_str())
+            .collect();
+        assert!(paths.contains(&"service.md"));
+        assert!(paths.contains(&"ledger.md"));
+        assert!(paths.contains(&"Retention Policy.md"));
+
+        // Desktop Cmd+K search returns direct keyword hits plus graph/vector
+        // related pages in `semantic` in a single round-trip, never leaking
+        // reserved docs or `.cowiki/sources/`.
+        let desktop_search = engine.search(&space.slug, "Billing Service", 10).unwrap();
+        assert_eq!(desktop_search.keyword.len(), 1);
+        assert_eq!(desktop_search.keyword[0].slug, "service");
+        let semantic_slugs: Vec<&str> = desktop_search
+            .semantic
+            .iter()
+            .map(|hit| hit.slug.as_str())
+            .collect();
+        assert!(
+            semantic_slugs.contains(&"ledger"),
+            "expected linked page 'ledger' in desktop semantic hits, got: {desktop_search:?}"
+        );
+
+        let stats = engine.index_stats(&space.slug).unwrap();
+        assert_eq!(stats.schema_version, 4);
+        assert!(stats.indexed_pages >= 3);
+        assert!(stats.knowledge_units >= 3);
+        assert!(stats.cached_embeddings >= 3);
+        assert!(stats.page_links >= 2);
+    }
+
+    fn agent_change_blob(repo: &Repository, refname: &str, path: &str) -> (git2::Oid, Vec<u8>) {
+        let commit = repo
+            .find_reference(refname)
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        let tree = commit.tree().unwrap();
+        let entry = tree.get_path(Path::new(path)).unwrap();
+        let blob = repo.find_blob(entry.id()).unwrap();
+        (entry.id(), blob.content().to_vec())
+    }
+
+    #[test]
+    fn agent_change_refresh_preserves_raw_crlf_bytes_even_when_head_is_normalized() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let repo = Repository::open(&folder).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        let crlf = "---\r\ntype: Note\r\n---\r\n\r\nKeep CRLF.\r\n";
+        std::fs::write(folder.join("crlf.md"), crlf).unwrap();
+        engine
+            .submit(&space.slug, &["crlf.md".to_string()])
+            .unwrap();
+        // Simulate a HEAD blob normalized to LF while the worktree keeps CRLF:
+        // Git reports that file clean under core.autocrlf, so the snapshot must
+        // still keep the filesystem bytes. Reusing the HEAD blob would lose them.
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let head_tree = head.tree().unwrap();
+        let normalized = repo.blob(b"---\ntype: Note\n---\n\nKeep CRLF.\n").unwrap();
+        let mut builder = repo.treebuilder(Some(&head_tree)).unwrap();
+        builder.insert("crlf.md", normalized, 0o100644).unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "normalize",
+            &tree,
+            &[&head],
+        )
+        .unwrap();
+
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        let base = format!("refs/cowiki/agent-bases/{}", change.id);
+        let branch = format!("refs/heads/agent/{}", change.id);
+        let (base_id, base_bytes) = agent_change_blob(&repo, &base, "crlf.md");
+        assert_eq!(base_bytes, crlf.as_bytes());
+        for _ in 0..3 {
+            engine.list_agent_changes(&space.slug).unwrap();
+        }
+        let (result_id, result_bytes) = agent_change_blob(&repo, &branch, "crlf.md");
+        assert_eq!(result_bytes, crlf.as_bytes());
+        assert_eq!(
+            result_id, base_id,
+            "an untouched page keeps its raw snapshot blob across refreshes"
+        );
+    }
+
+    #[test]
+    fn agent_change_refresh_updates_only_changed_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let untouched = "# Untouched\n\nStill here.\n";
+        let before = "# Page\n\nOriginal text.\n";
+        let after = "# Page\n\nModified text.\n";
+        std::fs::write(folder.join("untouched.md"), untouched).unwrap();
+        std::fs::write(folder.join("page.md"), before).unwrap();
+        engine
+            .submit(
+                &space.slug,
+                &["untouched.md".to_string(), "page.md".to_string()],
+            )
+            .unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        // The worktree keeps the exact raw bytes the snapshot captured; submit
+        // may have added generated frontmatter, so read the expected bytes here.
+        let untouched_raw = std::fs::read(change.worktree_path.join("untouched.md")).unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        let base = format!("refs/cowiki/agent-bases/{}", change.id);
+        let branch = format!("refs/heads/agent/{}", change.id);
+        let (untouched_id, base_untouched) =
+            agent_change_blob(&repo_for(&folder), &base, "untouched.md");
+        assert_eq!(base_untouched, untouched_raw);
+        let (old_page_id, _) = agent_change_blob(&repo_for(&folder), &branch, "page.md");
+
+        // Give the filesystem a different timestamp before the same-segment edit.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(change.worktree_path.join("page.md"), after).unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+
+        let repo = repo_for(&folder);
+        let (new_untouched_id, untouched_bytes) = agent_change_blob(&repo, &branch, "untouched.md");
+        let (new_page_id, page_bytes) = agent_change_blob(&repo, &branch, "page.md");
+        assert_eq!(new_untouched_id, untouched_id);
+        assert_eq!(untouched_bytes, untouched_raw);
+        assert_eq!(page_bytes, after.as_bytes());
+        assert_ne!(new_page_id, old_page_id);
+    }
+
+    fn repo_for(folder: &std::path::Path) -> Repository {
+        Repository::open(folder).unwrap()
+    }
+
+    #[test]
+    #[ignore = "manual performance check: 1,000-page Agent Change refresh"]
+    fn snapshot_refresh_reuses_unchanged_blobs_for_a_large_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let space = engine.add_space("Notes", "notes", &folder).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..1000 {
+            let path = format!("page-{index:04}.md");
+            std::fs::write(
+                folder.join(&path),
+                format!("# Page {index}\n\nBody {index}.\n"),
+            )
+            .unwrap();
+            paths.push(path);
+        }
+        engine.submit(&space.slug, &paths).unwrap();
+        let change = engine.create_agent_change(&space.slug, "Codex").unwrap();
+        engine.list_agent_changes(&space.slug).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            change.worktree_path.join("page-0000.md"),
+            "# Page 0\n\nEdited.\n",
+        )
+        .unwrap();
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let start = std::time::Instant::now();
+            engine.list_agent_changes(&space.slug).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "snapshot refresh median: {:?} (min {:?}, max {:?})",
+            times[times.len() / 2],
+            times[0],
+            times[times.len() - 1]
         );
     }
 }

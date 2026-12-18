@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, GitBranch, GitMerge } from 'lucide-react';
+import { Check, GitBranch, GitMerge, GitPullRequest } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 import { DiffView } from '../components/review/DiffView';
 import { ReviewBackButton } from '../components/review/ReviewBackButton';
 import { ReviewInbox, ReviewInboxRow } from '../components/review/ReviewInbox';
 import { AvatarBadge } from '../components/ui/avatar-badge';
-import { C, fonts } from '../lib/design';
+import { C } from '../lib/design';
 import type {
   CloudClient,
   CloudPullRequest,
@@ -153,7 +153,7 @@ export function CloudReviewsView({
           />
         ) : (
           <ReviewInbox
-            description="Review submitted changes before they become Cloud main."
+            description="Changes waiting to reach Cloud main."
             empty="No pull requests yet."
             loading={loading}
           >
@@ -162,12 +162,12 @@ export function CloudReviewsView({
                 <ReviewInboxRow
                   key={pullRequest.id}
                   first={index === 0}
-                  icon={<GitBranch size={17} color={C.faint} />}
+                  icon={<GitPullRequest size={16} />}
                   title={`#${pullRequest.number} ${pullRequest.title}`}
                   subtitle={`${pullRequest.authorName} · ${pullRequest.headRef} → ${pullRequest.baseRef}`}
                   status={statusLabel(pullRequest.status)}
                   onOpen={() => navigate(cloudSpaceRoute(space.id, 'reviews', pullRequest.id))}
-                  trailing={<AvatarBadge name={pullRequest.authorName} size={26} />}
+                  trailing={<AvatarBadge name={pullRequest.authorName} size={22} />}
                 />
               ))
               : undefined}
@@ -223,9 +223,7 @@ function CloudReviewDetail({
         <div style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
             <GitBranch size={19} color={C.faint} />
-            <h1 style={{ margin: 0, color: C.ink, fontFamily: fonts.serif, fontSize: 28 }}>
-              {pullRequest.title}
-            </h1>
+            <h1 className="view-title">{pullRequest.title}</h1>
           </div>
           <p style={{ margin: '6px 0 0 28px', color: C.muted, fontSize: 13 }}>
             {pullRequest.authorName} · {pullRequest.headRef} → {pullRequest.baseRef}
@@ -257,7 +255,7 @@ function CloudReviewDetail({
       </div>
 
       {pullRequest.body && (
-        <p style={{ margin: '18px 0 0 28px', color: C.ink2, fontSize: 13.5, lineHeight: 1.6 }}>
+        <p style={{ margin: '18px 0 0 28px', color: C.ink2, fontSize: 13, lineHeight: 1.6 }}>
           {pullRequest.body}
         </p>
       )}
@@ -294,12 +292,12 @@ function ActionButton({
         alignItems: 'center',
         gap: 6,
         border: subtle ? `1px solid ${C.line}` : 'none',
-        borderRadius: 7,
+        borderRadius: 6,
         padding: '8px 11px',
         background: subtle ? C.panel : C.ink,
         color: subtle ? C.muted : C.onAccent,
         cursor: disabled ? 'default' : 'pointer',
-        fontSize: 12.5,
+        fontSize: 13,
         fontWeight: 650,
         opacity: disabled ? 0.55 : 1,
         whiteSpace: 'nowrap',
@@ -317,7 +315,7 @@ const statusPillStyle: React.CSSProperties = {
   borderRadius: 999,
   background: C.panel,
   color: C.muted,
-  fontSize: 11.5,
+  fontSize: 12,
   fontWeight: 650,
 };
 

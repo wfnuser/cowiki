@@ -4,12 +4,21 @@ import { tags as t } from '@lezer/highlight';
 import { C, fonts, shadows } from '@/lib/design';
 
 /**
- * Editor chrome + live-preview line styles, mirroring the `.prose`
- * typography of the read view so edit mode is visually seamless.
+ * Editor chrome + live-preview line styles. Sizes come from the `--doc-*`
+ * tokens in index.css that the reader's `.prose` uses too, so a line sits at
+ * the same place whether the page is read or edited. The host lays out the
+ * page (padding, width); the editor adds no padding of its own.
  */
+const heading = (level: 1 | 2 | 3 | 4) => ({
+  fontSize: `var(--doc-h${level}-size)`,
+  lineHeight: `var(--doc-h${level}-line)`,
+  // A heading's space above, less the blank line or gap that comes before it.
+  paddingTop: `calc(var(--doc-h${level}-above) - var(--doc-gap))`,
+});
+
 export const editorTheme = EditorView.theme({
   '&': {
-    fontSize: '14px',
+    fontSize: 'var(--doc-size)',
     color: C.ink,
     backgroundColor: 'transparent',
     height: '100%',
@@ -17,32 +26,56 @@ export const editorTheme = EditorView.theme({
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': {
     fontFamily: fonts.sans,
-    lineHeight: '1.72',
+    lineHeight: 'var(--doc-line)',
     overflow: 'auto',
   },
   '.cm-content': {
-    padding: '36px 48px 56px 56px',
+    padding: '0',
     caretColor: C.ink,
-    maxWidth: '820px',
   },
-  '.cm-line': { padding: '0.08rem 0' },
+  // drawSelection() hides the native caret and draws its own. CodeMirror's
+  // default cursor border is black and does not follow html.dark, so the caret
+  // vanished on a dark background. Colour it from the same token as the text.
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: C.ink,
+  },
+  '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
+    backgroundColor: 'color-mix(in srgb, var(--color-accent) 26%, transparent)',
+  },
+  '.cm-line': { padding: '0' },
 
-  // Headings — match .prose h1/h2/h3
-  '.cm-lp-h1': {
-    fontFamily: fonts.serif, fontSize: '2.25rem', fontWeight: '700',
-    lineHeight: '1.25', paddingTop: '1.1rem', paddingBottom: '0.35rem',
-  },
-  '.cm-lp-h2': {
-    fontFamily: fonts.serif, fontSize: '1.5rem', fontWeight: '600',
-    lineHeight: '1.3', paddingTop: '1.15rem', paddingBottom: '0.4rem',
-  },
-  '.cm-lp-h3': {
-    fontSize: '1.125rem', fontWeight: '600',
-    paddingTop: '0.9rem', paddingBottom: '0.25rem',
-  },
-  '.cm-lp-h4, .cm-lp-h5, .cm-lp-h6': {
-    fontSize: '1rem', fontWeight: '600',
-    paddingTop: '0.7rem', paddingBottom: '0.2rem',
+  // A blank line between blocks is the reader's gap between them; a block
+  // written right under another gets the same gap above it. Locking height
+  // keeps blank quote lines (which hold a hidden QuoteMark buffer) at exactly
+  // one --doc-gap across macOS CoreText and Linux FreeType/WebKitGTK.
+  '.cm-lp-blank': { lineHeight: 'var(--doc-gap)', height: 'var(--doc-gap)', fontSize: '8px' },
+  // CodeMirror's caret helpers beside hidden markup must not make a line taller:
+  // at 1em + vertical-align: middle, a 40px heading or 12px blank quote line
+  // expands past the font's line-height (notably in WebKit). Sitting on the
+  // baseline at cap-height keeps coordsIn() accurate without pushing the line box.
+  '.cm-widgetBuffer': { verticalAlign: 'baseline', height: '0.8em' },
+  // A rule is the reader's: 24px above and below a 1px line (blank lines give 12 each).
+  '.cm-lp-rule': { lineHeight: '25px' },
+  '.cm-lp-tight': { paddingTop: 'var(--doc-gap)' },
+
+  // Headings — the same sizes as .prose h1…h6
+  '.cm-lp-h1': { ...heading(1), fontFamily: 'var(--doc-display-font)', fontWeight: '700', letterSpacing: '-0.01em' },
+  '.cm-lp-h2': { ...heading(2), fontFamily: 'var(--doc-display-font)', fontWeight: '600' },
+  '.cm-lp-h3': { ...heading(3), fontWeight: '600' },
+  '.cm-lp-h4, .cm-lp-h5, .cm-lp-h6': { ...heading(4), fontWeight: '600' },
+  '.cm-lp-h1.cm-lp-tight': { paddingTop: 'var(--doc-h1-above)' },
+  '.cm-lp-h2.cm-lp-tight': { paddingTop: 'var(--doc-h2-above)' },
+  '.cm-lp-h3.cm-lp-tight': { paddingTop: 'var(--doc-h3-above)' },
+  '.cm-lp-h4.cm-lp-tight, .cm-lp-h5.cm-lp-tight, .cm-lp-h6.cm-lp-tight': { paddingTop: 'var(--doc-h4-above)' },
+  '.cm-line.cm-lp-first': { paddingTop: '0' },
+  // `## ` shows in the margin while the caret is on the heading, so the
+  // heading's text does not move.
+  '.cm-lp-hmark': {
+    position: 'absolute',
+    transform: 'translateX(-100%)',
+    paddingRight: '0.25em',
+    color: C.faint,
+    fontWeight: '400',
   },
 
   // Blockquote
@@ -51,17 +84,37 @@ export const editorTheme = EditorView.theme({
     paddingLeft: '1rem',
     color: C.ink2,
   },
+  // Callouts: the reader's rule colour and title (index.css, "Callouts").
+  '.cm-lp-quote:is(.cm-lp-callout-note, .cm-lp-callout-tip, .cm-lp-callout-warning, .cm-lp-callout-danger)': {
+    borderLeftColor: 'color-mix(in srgb, var(--callout) 70%, transparent)',
+  },
+  '.cm-lp-callout-title': { display: 'inline' },
+  // Override the Blockquote syntax-highlight span (t.quote -> ink2) so the
+  // callout title takes the callout's colour, matching the reader.
+  '.cm-lp-callout-title, .cm-lp-callout-title span': { color: 'var(--callout, var(--color-text))' },
+  '.cm-lp-callout-mark': { color: C.faint, fontWeight: '400' },
 
-  // Fenced code blocks
+  // Fenced code blocks: the fence lines are the block's top and bottom
+  // padding; their text shows only while the caret is inside.
   '.cm-lp-code': {
     backgroundColor: C.sidebar,
     fontFamily: fonts.mono,
-    fontSize: '0.85em',
-    lineHeight: '1.6',
-    padding: '0 1rem',
+    fontSize: 'var(--doc-code-size)',
+    lineHeight: 'var(--doc-code-line)',
+    paddingLeft: '16px',
+    paddingRight: '16px',
   },
-  '.cm-lp-code-first': { borderRadius: '6px 6px 0 0', paddingTop: '0.5rem' },
-  '.cm-lp-code-last': { borderRadius: '0 0 6px 6px', paddingBottom: '0.5rem' },
+  // Keep a code block's gap above outside its background.
+  '.cm-lp-code.cm-lp-tight': {
+    paddingTop: '0',
+    borderTop: 'var(--doc-gap) solid transparent',
+    backgroundClip: 'padding-box',
+  },
+  '.cm-lp-fence': { lineHeight: 'var(--doc-code-pad)', color: 'transparent' },
+  '.cm-lp-fence.cm-lp-fence-shown': { color: C.faint },
+  '.cm-lp-fence:not(.cm-lp-fence-shown) span': { color: 'transparent' },
+  '.cm-lp-fence-open': { borderRadius: '6px 6px 0 0' },
+  '.cm-lp-fence-close': { borderRadius: '0 0 6px 6px' },
 
   // Frontmatter
   '.cm-lp-frontmatter': {
@@ -71,20 +124,51 @@ export const editorTheme = EditorView.theme({
     lineHeight: '1.6',
   },
 
-  // Tables stay source-mode; mono keeps the pipes aligned
+  // Tables render as `.prose table` while the caret is elsewhere; source mode
+  // uses monospace to keep the pipes aligned while editing the table.
   '.cm-lp-table': { fontFamily: fonts.mono, fontSize: '0.85em', lineHeight: '1.6' },
+  '.cm-lp-table-widget': { display: 'block', margin: '0', cursor: 'text' },
+  '.cm-lp-table-widget table': { margin: '0' },
 
-  // Inline widgets
-  '.cm-lp-bullet': { color: C.faint, display: 'inline-block', width: '1em' },
+  // List markers fill one --doc-indent, like the reader's (see .prose li).
+  '.cm-lp-bullet': {
+    display: 'inline-block',
+    position: 'relative',
+    width: 'var(--doc-indent)',
+    height: 'calc(var(--doc-line) * 1em)',
+    verticalAlign: 'top',
+    textIndent: '0',
+  },
+  '.cm-lp-bullet::before': {
+    content: '""',
+    position: 'absolute',
+    left: '9px',
+    top: 'calc(var(--doc-line) * 0.5em - 2.5px)',
+    width: '5px',
+    height: '5px',
+    borderRadius: '50%',
+    background: 'var(--color-text-tertiary)',
+  },
+  '.cm-lp-ol-mark': {
+    display: 'inline-block',
+    width: 'var(--doc-indent)',
+    paddingRight: '0.3em',
+    boxSizing: 'border-box',
+    textAlign: 'right',
+    textIndent: '0',
+    color: C.ink2,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  '.cm-lp-ol-mark span': { color: 'inherit' },
   '.cm-lp-hr': {
     display: 'inline-block', width: '100%', verticalAlign: 'middle',
     borderTop: `1px solid ${C.line}`,
   },
   '.cm-lp-checkbox': {
-    accentColor: C.accent,
-    width: '14px', height: '14px',
-    verticalAlign: 'middle',
-    margin: '0 0.45em 0.2em 0',
+    width: '15px', height: '15px',
+    verticalAlign: 'top',
+    margin: 'calc((var(--doc-line) * 1em - 15px) / 2) 7px 0 2px',
     cursor: 'pointer',
   },
   '.cm-lp-image': {
@@ -93,16 +177,13 @@ export const editorTheme = EditorView.theme({
   },
 
   // Links
-  '.cm-lp-link': {
-    textDecoration: 'underline', textUnderlineOffset: '2px',
+  // Same as the reader's links (index.css, ".prose a").
+  '.cm-lp-link, .cm-lp-wikilink': {
+    textDecoration: 'underline 1px', textUnderlineOffset: '3px',
+    textDecorationColor: 'color-mix(in srgb, currentColor 30%, transparent)',
     cursor: 'pointer',
   },
-  '.cm-lp-wikilink': {
-    color: C.accent,
-    textDecoration: 'underline', textUnderlineOffset: '2px',
-    textDecorationColor: `color-mix(in srgb, ${C.accent} 40%, transparent)`,
-    cursor: 'pointer',
-  },
+  '.cm-lp-wikilink': { color: C.accent },
 
   // Autocomplete popup
   '.cm-tooltip.cm-tooltip-autocomplete': {
@@ -118,15 +199,15 @@ export const editorTheme = EditorView.theme({
   },
 });
 
-/** GitHub-light syntax colors for fenced code; not the UI palette. */
+/** Code colours from index.css (--color-syntax-*), with dark values; not the UI palette. */
 const syntax = {
-  keyword: '#cf222e',
-  string: '#0a3069',
-  comment: '#6e7781',
-  literal: '#0550ae',
-  type: '#953800',
-  fn: '#8250df',
-  tag: '#116329',
+  keyword: 'var(--color-syntax-keyword)',
+  string: 'var(--color-syntax-string)',
+  comment: 'var(--color-syntax-comment)',
+  literal: 'var(--color-syntax-literal)',
+  type: 'var(--color-syntax-type)',
+  fn: 'var(--color-syntax-fn)',
+  tag: 'var(--color-syntax-tag)',
 } as const;
 
 /** Inline markdown + code-token colors (GitHub-light-ish, warmed to match). */
@@ -140,7 +221,7 @@ export const editorHighlighting = syntaxHighlighting(HighlightStyle.define([
     color: C.accent, backgroundColor: C.rail,
     borderRadius: '3px', padding: '1px 4px',
   },
-  { tag: t.link, textDecoration: 'underline', textUnderlineOffset: '2px' },
+  { tag: t.link, textDecoration: 'underline 1px', textUnderlineOffset: '3px' },
   { tag: t.url, color: C.muted },
   // Markdown punctuation (visible only near the cursor)
   { tag: t.processingInstruction, color: C.faint },
@@ -158,5 +239,6 @@ export const editorHighlighting = syntaxHighlighting(HighlightStyle.define([
   { tag: t.operator, color: syntax.keyword },
   { tag: t.tagName, color: syntax.tag },
   { tag: t.attributeName, color: syntax.literal },
-  { tag: t.heading, fontWeight: '600' },
+  // Weight comes from the heading's line (.cm-lp-h1…), as in the reader.
+  { tag: t.heading, fontWeight: 'inherit' },
 ]));

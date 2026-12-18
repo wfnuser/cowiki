@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const MAX_TOOL_BYTES: u64 = 32 * 1024 * 1024;
@@ -213,7 +213,7 @@ fn resolve_program(
 
 fn run_resolved(program: &Path, args: &[&OsStr], deadline: Instant) -> Result<String, String> {
     let output = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    let mut command = Command::new(program);
+    let mut command = crate::quiet_command::quiet(program);
     command.args(args).env_clear().env("LC_ALL", "C");
     // Preserve only OS/runtime locations needed by native converters, never
     // Agent, Cloud or API credentials. Executable lookup happened before clearing.

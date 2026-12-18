@@ -1,9 +1,9 @@
 import { useEffect, useState, useMemo } from 'react';
 import {
   ChevronRight, FileText, Folder,
-  MoreHorizontal, Plus, FolderPlus, Settings, BookOpen, GitPullRequest, Users, History,
-  FileCode, Pencil, Trash2, Search, Unlink,
-  PanelLeft,
+  MoreHorizontal, Plus, FolderPlus, Settings, House, GitPullRequest, Users, History,
+  FileCode, Pencil, Trash2, Search,
+  PanelLeft, CalendarDays, CheckSquare, Layers,
 } from 'lucide-react';
 import type { Workspace, PageMeta, SourceItem } from '../../api';
 import { SearchModal } from '../SearchModal';
@@ -11,9 +11,15 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { APP_HEADER_HEIGHT, C, colorForSpaceId, shadows } from '@/lib/design';
+import { modifierKey } from '@/lib/platform';
 import { conceptIdFromPath, visiblePageTree } from '@/lib/okf-pages';
+import { cn } from '@/lib/utils';
+import { useI18n } from '@/lib/I18nContext';
+import type { ModuleId } from '@/lib/space-features';
+import type { PluginAction } from '@/plugins/host';
 
-export type NavTab = 'wiki' | 'reviews' | 'members' | 'history' | 'links';
+/** 'home' is the Space's start page; 'wiki' means a page or Source is open. */
+export type NavTab = 'home' | 'journals' | 'wiki' | 'tasks' | 'flashcards' | 'reviews' | 'members' | 'history' | 'links' | `plugin:${string}`;
 
 interface SpacePanelProps {
   workspace: Workspace | null;
@@ -26,7 +32,6 @@ interface SpacePanelProps {
   reviewCount: number;
   isPersonal: boolean;
   showReviews?: boolean;
-  showLinkDiagnostics?: boolean;
   isOwner: boolean;
   onSelectPage: (slug: string, path?: string) => void;
   onSelectSource: (filename: string) => void;
@@ -38,11 +43,18 @@ interface SpacePanelProps {
   onRenamePath: (path: string, isFolder: boolean, title: string) => void;
   onDeletePath: (path: string, isFolder: boolean, title: string) => void;
   onShowIngest: () => void;
+  /** Open Settings on this Space's group (the gear at the foot of the sidebar). */
   onSettings?: () => void;
   onCollapse: () => void;
   /** Cloud main uses the same panel and tree without local mutation controls. */
   readOnly?: boolean;
   showHistory?: boolean;
+  /** Optional modules this person sees in the Space (journal, tasks). */
+  modules?: ModuleId[];
+  pluginActions?: PluginAction[];
+  onPluginAction?: (id: string) => void;
+  /** The Journal module is on: Journals (the stream of days) follows Home. */
+  journals?: boolean;
 }
 
 export function SpacePanel({
@@ -56,8 +68,6 @@ export function SpacePanel({
   reviewCount,
   isPersonal,
   showReviews = !isPersonal,
-  showLinkDiagnostics = false,
-  isOwner,
   onSelectPage,
   onSelectSource,
   onNewPage,
@@ -68,10 +78,15 @@ export function SpacePanel({
   onDeletePath,
   onShowIngest,
   onSettings,
+  modules = [],
+  pluginActions = [],
+  onPluginAction,
   onCollapse,
   readOnly = false,
   showHistory = true,
+  journals = false,
 }: SpacePanelProps) {
+  const { t, tl } = useI18n();
   const [searchOpen, setSearchOpen] = useState(false);
   const hasWorkspace = !!workspace;
   useEffect(() => {
@@ -94,19 +109,23 @@ export function SpacePanel({
           borderBottom: `1px solid ${C.line}`,
           height: APP_HEADER_HEIGHT, minHeight: APP_HEADER_HEIGHT,
         }}>
-          <span style={{ flex: 1 }}>Select a space</span>
+          <span style={{ flex: 1 }}>{t('Select a space')}</span>
           <CollapseButton onClick={onCollapse} />
         </div>
       </aside>
     );
   }
 
-  const navItems: { tab: NavTab; icon: React.ReactNode; label: string; badge?: number; hide?: boolean }[] = [
-    { tab: 'wiki', icon: <BookOpen size={16} />, label: 'Wiki' },
+  const navItems: { tab: NavTab; icon: React.ReactNode; label: string; badge?: number; hide?: boolean; action?: string }[] = [
+    { tab: 'home', icon: <House size={16} />, label: 'Home' },
+    { tab: 'journals', icon: <CalendarDays size={16} />, label: 'Journals', hide: !journals },
+    ...pluginActions.map((action) => ({ tab: `plugin:${action.id}` as const, action: action.id,
+      icon: action.icon === 'calendar' ? <CalendarDays size={16} /> : <FileText size={16} />, label: action.label })),
+    { tab: 'tasks', icon: <CheckSquare size={16} />, label: 'Tasks', hide: !modules.includes('tasks') },
+    { tab: 'flashcards', icon: <Layers size={16} />, label: 'Flashcards', hide: !modules.includes('flashcards') },
     { tab: 'reviews', icon: <GitPullRequest size={16} />, label: 'Reviews', badge: reviewCount || undefined, hide: !showReviews },
     { tab: 'members', icon: <Users size={16} />, label: 'Members & roles', hide: isPersonal },
     { tab: 'history', icon: <History size={16} />, label: 'History', hide: !showHistory },
-    { tab: 'links', icon: <Unlink size={16} />, label: 'Links', hide: !showLinkDiagnostics },
   ];
 
   const wikiActive = activeTab === 'wiki';
@@ -115,81 +134,49 @@ export function SpacePanel({
   return (
     <aside style={panelStyle}>
       {/* Space name header */}
+      {/* A plain title; Settings live behind the gear at the foot. */}
       <div data-tauri-drag-region="deep" style={{
-        padding: '0 16px', display: 'flex', alignItems: 'center', gap: 9,
+        padding: '0 10px 0 10px', display: 'flex', alignItems: 'center', gap: 4,
         borderBottom: `1px solid ${C.line}`,
         height: APP_HEADER_HEIGHT, minHeight: APP_HEADER_HEIGHT, userSelect: 'none',
       }}>
-        <div style={{
-          width: 26, height: 26, borderRadius: 8,
-          background: spaceColor, color: C.onAccent,
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          fontSize: 12, fontWeight: 700,
-        }}>
-          {workspace.name[0]?.toUpperCase()}
-        </div>
-        <span style={{ fontSize: 15.5, fontWeight: 650, color: C.ink, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {workspace.name}
-        </span>
+        <h2 data-space-title className="m-0 flex h-8 min-w-0 flex-1 items-center gap-2 px-1.5" title={workspace.name}>
+          <SpaceTile name={workspace.name} color={spaceColor} />
+          <span className="min-w-0 truncate text-body font-semibold text-text">{workspace.name}</span>
+        </h2>
         <CollapseButton onClick={onCollapse} />
       </div>
 
       {/* Nav items */}
-      <div style={{ padding: '10px 0 6px' }}>
-        {navItems.filter((n) => !n.hide).map((n) => (
-          <button
-            key={n.tab}
-            onClick={() => onTabChange(n.tab)}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 9, width: 'calc(100% - 16px)',
-              padding: '8px 14px', margin: '1px 8px', borderRadius: 8, border: 'none', cursor: 'pointer',
-              background: activeTab === n.tab ? C.accentSoft : 'transparent',
-              color: activeTab === n.tab ? C.accent : C.ink2,
-              fontSize: 14, fontWeight: activeTab === n.tab ? 600 : 450,
-              transition: 'all 0.1s',
-              textAlign: 'left',
-            }}
-            onMouseEnter={(e) => { if (activeTab !== n.tab) e.currentTarget.style.background = C.rail; }}
-            onMouseLeave={(e) => { if (activeTab !== n.tab) e.currentTarget.style.background = 'transparent'; }}
-          >
-            {n.icon}
-            <span style={{ flex: 1 }}>{n.label}</span>
-            {n.badge != null && n.badge > 0 && (
-              <span style={{
-                fontSize: 11.5, fontWeight: 700, padding: '0 5px', borderRadius: 999,
-                background: C.accent, color: C.onAccent, minWidth: 18, height: 18,
-                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-              }}>
-                {n.badge}
-              </span>
-            )}
-          </button>
-        ))}
-        {/* Space settings — same nav row style, only for non-personal owner */}
-        {!isPersonal && isOwner && onSettings && (
-          <button
-            onClick={onSettings}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 9, width: 'calc(100% - 16px)',
-              padding: '8px 14px', margin: '1px 8px', borderRadius: 8, border: 'none', cursor: 'pointer',
-              background: 'transparent',
-              color: C.ink2,
-              fontSize: 14, fontWeight: 450,
-              transition: 'all 0.1s',
-              textAlign: 'left',
-            }}
-            onMouseEnter={(e) => { e.currentTarget.style.background = C.rail; }}
-            onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
-          >
-            <Settings size={16} />
-            <span style={{ flex: 1 }}>Space settings</span>
-          </button>
-        )}
+      {/* The open one is a quiet grey row, like the page tree. */}
+      <div style={{ padding: '8px 0 4px' }}>
+        {navItems.filter((n) => !n.hide).map((n) => {
+          const active = activeTab === n.tab;
+          return (
+            <button
+              key={n.tab}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => n.action ? onPluginAction?.(n.action) : onTabChange(n.tab)}
+              className={cn(
+                'mx-2 my-px flex w-[calc(100%-16px)] items-center gap-2.5 rounded-md px-2.5 py-[5px] text-left text-body transition-colors',
+                active ? 'bg-bg-active/70 font-medium text-text' : 'text-text-nav hover:bg-bg-hover hover:text-text',
+              )}
+            >
+              <span className={cn('flex shrink-0', active ? 'text-accent' : 'text-text-tertiary')}>{n.icon}</span>
+              <span style={{ flex: 1 }}>{tl(n.label)}</span>
+              {n.badge != null && n.badge > 0 && (
+                <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-bg-active px-1.5 text-caption font-semibold tabular-nums text-text-secondary">
+                  {n.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* Tree content — always visible regardless of active tab */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '4px 8px' }}>
-        {/* Search — opens the palette (⌘K) */}
+        {/* Search — opens the palette (⌘K / Ctrl+K) */}
         {!readOnly && (
           <button
             onClick={() => setSearchOpen(true)}
@@ -201,9 +188,9 @@ export function SpacePanel({
             }}
           >
             <Search size={13} style={{ flexShrink: 0 }} />
-            <span style={{ flex: 1 }}>Search…</span>
-            <span style={{ fontSize: 11.5, color: C.faint, opacity: 0.75, letterSpacing: '0.04em' }}>
-              ⌘ K
+            <span style={{ flex: 1 }}>{t('Search…')}</span>
+            <span style={{ fontSize: 12, color: C.faint, opacity: 0.75, letterSpacing: '0.04em' }}>
+              {modifierKey()}K
             </span>
           </button>
         )}
@@ -211,9 +198,9 @@ export function SpacePanel({
         {/* Section 1: Sources */}
         {!readOnly && (
           <ContentSection
-            title="Sources"
+            title={t('Sources')}
             items={sources}
-            emptyText="No sources yet"
+            emptyText={t('No sources yet')}
             renderItem={(s) => (
               <SourceEntry
                 key={s.filename}
@@ -225,8 +212,8 @@ export function SpacePanel({
             menuItems={
               <button
                 type="button"
-                aria-label="Add Source"
-                title="Add Source"
+                aria-label={t('Add Source')}
+                title={t('Add Source')}
                 onClick={onShowIngest}
                 style={{
                   background: 'none', border: 'none', cursor: 'pointer', padding: 2,
@@ -241,10 +228,10 @@ export function SpacePanel({
 
         {/* OKF concepts form one arbitrary bundle-relative hierarchy. */}
         <ContentSection
-          title="Knowledge"
+          title={t('Knowledge')}
           defaultExpanded
           items={visiblePageTree(pages)}
-          emptyText="No pages yet"
+          emptyText={t('No pages yet')}
           renderItem={(p) => (
             <PageTreeItem
               key={`${p.kind}:${p.path}`}
@@ -262,7 +249,7 @@ export function SpacePanel({
           menuItems={!readOnly ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button style={{
+                <button type="button" aria-label={t('Add page or folder')} title={t('Add page or folder')} style={{
                   background: 'none', border: 'none', cursor: 'pointer', padding: 2, borderRadius: 4,
                   color: C.faint, display: 'flex',
                 }} onClick={(e) => e.stopPropagation()}>
@@ -270,13 +257,26 @@ export function SpacePanel({
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-40">
-                <DropdownMenuItem onClick={onNewPage}><FileText size={14} className="mr-2" /> New Page</DropdownMenuItem>
-                <DropdownMenuItem onClick={onNewFolder}><FolderPlus size={14} className="mr-2" /> New Folder</DropdownMenuItem>
+                <DropdownMenuItem onClick={onNewPage}><FileText size={14} className="mr-2" /> {t('New Page')}</DropdownMenuItem>
+                <DropdownMenuItem onClick={onNewFolder}><FolderPlus size={14} className="mr-2" /> {t('New Folder')}</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           ) : undefined}
         />
       </div>
+
+      {onSettings && !readOnly && (
+        <div style={{ padding: '6px 8px 10px', borderTop: `1px solid ${C.lineSoft}` }}>
+          <button
+            type="button"
+            onClick={onSettings}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[5px] text-left text-body text-text-nav transition-colors hover:bg-bg-hover hover:text-text"
+          >
+            <span className="flex shrink-0 text-text-tertiary"><Settings size={16} /></span>
+            {t('Settings')}
+          </button>
+        </div>
+      )}
 
       {!readOnly && (
         <SearchModal
@@ -288,7 +288,6 @@ export function SpacePanel({
         />
       )}
 
-      {/* Space settings moved into nav items above */}
     </aside>
   );
 }
@@ -322,7 +321,7 @@ function SectionHeader({ title, expanded, onToggle, menuItems }: SectionHeaderPr
       style={{
         display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
         borderRadius: 6, cursor: 'pointer', userSelect: 'none',
-        fontSize: 14, color: C.ink2,
+        fontSize: 14, color: C.nav,
       }}
       onMouseEnter={(e) => { e.currentTarget.style.background = C.rail; }}
       onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
@@ -391,7 +390,7 @@ function SourceEntry({
           display: 'flex', alignItems: 'center', gap: 8, width: '100%',
           padding: '6px 10px', borderRadius: 6, border: 'none', cursor: 'pointer',
           background: active ? `color-mix(in srgb, ${C.ink} 5%, transparent)` : 'transparent',
-          color: active ? C.ink : C.ink2,
+          color: active ? C.ink : C.nav,
           fontSize: 14, fontWeight: active ? 550 : 400,
           textAlign: 'left',
         }}
@@ -429,6 +428,7 @@ function PageTreeItem({
   onDeletePath: (path: string, isFolder: boolean, title: string) => void;
   readOnly: boolean;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const pl = depth * 14;
   const isActive = activePage === conceptIdFromPath(page.path);
@@ -446,20 +446,11 @@ function PageTreeItem({
     return (
       <>
         <div
+          className="group hover:bg-bg-hover"
           style={{
             display: 'flex', alignItems: 'center', gap: 8,
             padding: '6px 10px', paddingLeft: 10 + pl, borderRadius: 6,
-            cursor: 'pointer', fontSize: 14, color: C.ink2, position: 'relative',
-          }}
-          onMouseEnter={(e) => {
-            e.currentTarget.style.background = C.rail;
-            const btn = e.currentTarget.querySelector('[data-row-menu]') as HTMLElement | null;
-            if (btn) btn.style.opacity = '1';
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.style.background = 'transparent';
-            const btn = e.currentTarget.querySelector('[data-row-menu]') as HTMLElement | null;
-            if (btn) btn.style.opacity = '0';
+            cursor: 'pointer', fontSize: 14, color: C.nav, position: 'relative',
           }}
         >
           <span onClick={() => setOpen(!open)} style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, userSelect: 'none', minWidth: 0 }}>
@@ -469,19 +460,25 @@ function PageTreeItem({
           </span>
           {!readOnly && <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <button data-row-menu onClick={(e) => e.stopPropagation()} style={{
-                background: 'none', border: 'none', cursor: 'pointer', padding: 2, color: C.faint, display: 'flex',
-                opacity: 0, transition: 'opacity 0.1s',
-              }}>
+              <button
+                type="button"
+                data-row-menu
+                aria-label={`Folder options for ${title}`}
+                onClick={(e) => e.stopPropagation()}
+                className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                style={{
+                  background: 'none', border: 'none', cursor: 'pointer', padding: 2, color: C.faint, display: 'flex',
+                }}
+              >
                 <MoreHorizontal size={13} />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem onClick={() => onAddPageInFolder(folderPath)}><FileText size={14} className="mr-2" /> New Page</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onAddFolderInFolder(folderPath)}><FolderPlus size={14} className="mr-2" /> New Folder</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onRenamePath(folderPath, true, title)}><Pencil size={14} className="mr-2" /> Rename</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => onAddPageInFolder(folderPath)}><FileText size={14} className="mr-2" /> {t('New Page')}</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => onAddFolderInFolder(folderPath)}><FolderPlus size={14} className="mr-2" /> {t('New Folder')}</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => onRenamePath(folderPath, true, title)}><Pencil size={14} className="mr-2" /> {t('Rename')}</DropdownMenuItem>
               <DropdownMenuItem onClick={() => onDeletePath(folderPath, true, title)} className="text-red focus:text-red">
-                <Trash2 size={14} className="mr-2" /> Delete folder
+                <Trash2 size={14} className="mr-2" /> {t('Delete folder')}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>}
@@ -508,24 +505,15 @@ function PageTreeItem({
   const conceptId = conceptIdFromPath(pagePath);
   return (
     <div
+      className={cn('group', !isActive && 'hover:bg-bg-hover')}
       style={{
         display: 'flex', alignItems: 'center', gap: 8,
         padding: '6px 10px', paddingLeft: 10 + pl, borderRadius: 6,
         cursor: 'pointer', fontSize: 14,
-        background: isActive ? `color-mix(in srgb, ${C.ink} 5%, transparent)` : 'transparent',
-        color: isActive ? C.ink : C.ink2,
+        background: isActive ? `color-mix(in srgb, ${C.ink} 5%, transparent)` : undefined,
+        color: isActive ? C.ink : C.nav,
         fontWeight: isActive ? 550 : 400,
         boxShadow: isActive ? shadows.tick : 'none',
-      }}
-      onMouseEnter={(e) => {
-        if (!isActive) e.currentTarget.style.background = C.rail;
-        const btn = e.currentTarget.querySelector('[data-row-menu]') as HTMLElement | null;
-        if (btn) btn.style.opacity = '1';
-      }}
-      onMouseLeave={(e) => {
-        if (!isActive) e.currentTarget.style.background = 'transparent';
-        const btn = e.currentTarget.querySelector('[data-row-menu]') as HTMLElement | null;
-        if (btn) btn.style.opacity = '0';
       }}
     >
       <span onClick={() => onSelectPage(conceptId, pagePath)} style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
@@ -534,17 +522,23 @@ function PageTreeItem({
       </span>
       {!readOnly && <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <button data-row-menu onClick={(e) => e.stopPropagation()} style={{
-            background: 'none', border: 'none', cursor: 'pointer', padding: 2, color: C.faint, display: 'flex',
-            opacity: 0, transition: 'opacity 0.1s',
-          }}>
+          <button
+            type="button"
+            data-row-menu
+            aria-label={`Page options for ${title}`}
+            onClick={(e) => e.stopPropagation()}
+            className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+            style={{
+              background: 'none', border: 'none', cursor: 'pointer', padding: 2, color: C.faint, display: 'flex',
+            }}
+          >
             <MoreHorizontal size={13} />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-40">
-          <DropdownMenuItem onClick={() => onRenamePath(pagePath, false, title)}><Pencil size={14} className="mr-2" /> Rename</DropdownMenuItem>
+          <DropdownMenuItem onClick={() => onRenamePath(pagePath, false, title)}><Pencil size={14} className="mr-2" /> {t('Rename')}</DropdownMenuItem>
           <DropdownMenuItem onClick={() => onDeletePath(pagePath, false, title)} className="text-red focus:text-red">
-            <Trash2 size={14} className="mr-2" /> Delete
+            <Trash2 size={14} className="mr-2" /> {t('Delete')}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>}
@@ -560,15 +554,27 @@ const panelStyle: React.CSSProperties = {
   overflowY: 'auto',
 };
 
+function SpaceTile({ name, color }: { name: string; color: string }) {
+  return (
+    <span aria-hidden style={{
+      width: 22, height: 22, borderRadius: 6, background: color, color: C.onAccent, flexShrink: 0,
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 700,
+    }}>
+      {name[0]?.toUpperCase()}
+    </span>
+  );
+}
+
 function CollapseButton({ onClick }: { onClick: () => void }) {
+  const { t } = useI18n();
   return (
     <button
       type="button"
       onClick={onClick}
-      aria-label="Collapse sidebar"
-      title="Collapse sidebar"
+      aria-label={t('Collapse sidebar')}
+      title={t('Collapse sidebar')}
       style={{
-        width: 28, height: 28, padding: 0, border: 'none', borderRadius: 7,
+        width: 28, height: 28, padding: 0, border: 'none', borderRadius: 6,
         background: 'transparent', color: C.faint, cursor: 'pointer', flexShrink: 0,
         display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
       }}

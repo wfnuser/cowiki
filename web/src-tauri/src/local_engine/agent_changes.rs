@@ -1,4 +1,7 @@
-use super::{file_diff_from_bytes, safe_repo_path, FileDiff, LocalEngine};
+use super::{
+    add_worktree_bytes_to_index, agent_provenance_from_message, file_diff_from_bytes,
+    safe_repo_path, AgentProvenance, CachedSnapshotFile, FileDiff, LocalEngine, SnapshotCache,
+};
 use git2::{Oid, Repository, Signature, StatusOptions};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -10,6 +13,7 @@ const BRANCH_REF_PREFIX: &str = "refs/heads/agent/";
 const CONFLICT_REF_PREFIX: &str = "refs/cowiki/agent-conflicts/";
 const MERGED_REF_PREFIX: &str = "refs/cowiki/agent-merged/";
 const DISCARDED_REF_PREFIX: &str = "refs/cowiki/agent-discarded/";
+const INTEGRATED_REF_PREFIX: &str = "refs/cowiki/agent-integrated/";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -23,9 +27,19 @@ pub struct AgentChange {
 }
 
 impl LocalEngine {
+    #[cfg(test)]
     pub fn create_agent_change(
         &self,
         space_slug: &str,
+        agent_name: &str,
+    ) -> Result<AgentChange, String> {
+        self.create_agent_change_with_identity(space_slug, agent_name, agent_name)
+    }
+
+    pub fn create_agent_change_with_identity(
+        &self,
+        space_slug: &str,
+        title: &str,
         agent_name: &str,
     ) -> Result<AgentChange, String> {
         let space = self.find_space(space_slug)?;
@@ -34,19 +48,23 @@ impl LocalEngine {
             .head()
             .and_then(|head| head.peel_to_commit())
             .map_err(|_| "the Space needs a Git checkpoint before running an Agent".to_string())?;
-        let tree_id = snapshot_worktree(&repo)?;
+        let tree_id = snapshot_worktree(&repo, &self.snapshot_cache)?;
         let tree = repo.find_tree(tree_id).map_err(|error| error.to_string())?;
         let signature = Signature::now("CoWiki Agent", "agent@cowiki.app")
             .map_err(|error| error.to_string())?;
         let id = uuid::Uuid::new_v4().to_string();
-        let title = clean_agent_name(agent_name);
+        let title = clean_agent_name(title);
+        let agent_name = clean_agent_name(agent_name);
         let base_ref = base_ref(&id);
+        let message = format!(
+            "CoWiki Agent Change: {title}\n\nCoWiki-Agent: {agent_name}\nCoWiki-Agent-Change: {id}\nCoWiki-Agent-Task: {title}"
+        );
         let base_id = repo
             .commit(
                 Some(&base_ref),
                 &signature,
                 &signature,
-                &format!("CoWiki Agent Change: {title}"),
+                &message,
                 &tree,
                 &[&parent],
             )
@@ -76,6 +94,16 @@ impl LocalEngine {
             delete_reference_if_present(&repo, &branch_ref);
             delete_reference_if_present(&repo, &base_ref);
             return Err(error.to_string());
+        }
+
+        // The fresh worktree is still private to this startup. Restore raw
+        // snapshot bytes before exposing it to an Agent (Git may default to CRLF).
+        let checkout = restore_agent_snapshot_bytes(&worktree_path);
+        if let Err(error) = checkout {
+            let _ = self.cleanup_agent_worktree(&repo, &space.id, &id);
+            delete_reference_if_present(&repo, &branch_ref);
+            delete_reference_if_present(&repo, &base_ref);
+            return Err(format!("cannot restore Agent snapshot bytes: {error}"));
         }
 
         self.agent_change(space_slug, &id)
@@ -190,7 +218,7 @@ impl LocalEngine {
         let result_commit = repo
             .find_commit(result_id)
             .map_err(|error| error.to_string())?;
-        let draft_tree_id = snapshot_worktree(&repo)?;
+        let draft_tree_id = snapshot_worktree(&repo, &self.snapshot_cache)?;
         let draft_tree = repo
             .find_tree(draft_tree_id)
             .map_err(|error| error.to_string())?;
@@ -230,6 +258,8 @@ impl LocalEngine {
             &merged_tree,
             &mut before_write,
         )?;
+        let agent_touched = changed_paths(&repo, Some(&base_tree), &result_tree)?;
+        apply_okf_trust_reset_on_agent_paths(&space.local_path, &agent_touched)?;
         repo.reference(
             &merged_ref(change_id),
             result_id,
@@ -360,7 +390,7 @@ impl LocalEngine {
         if head_name.as_deref() != Some(branch_ref.as_str()) {
             return Err("Agent Change left its managed Git branch".to_string());
         }
-        let tree_id = snapshot_worktree(&worktree_repo)?;
+        let tree_id = snapshot_worktree(&worktree_repo, &self.snapshot_cache)?;
         if tree_id == current.tree_id() {
             return Ok(current.id());
         }
@@ -454,21 +484,202 @@ impl LocalEngine {
     }
 }
 
+pub(super) fn pending_merged_agent_contributions(
+    repo: &Repository,
+    parent: Option<&git2::Commit<'_>>,
+    committed_tree: &git2::Tree<'_>,
+) -> Result<Vec<AgentProvenance>, String> {
+    let parent_tree = parent
+        .map(|commit| commit.tree().map_err(|error| error.to_string()))
+        .transpose()?;
+    let committed_paths = changed_paths(repo, parent_tree.as_ref(), committed_tree)?;
+    if committed_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut contributions = Vec::new();
+    let references = repo
+        .references_glob(&format!("{MERGED_REF_PREFIX}*"))
+        .map_err(|error| error.to_string())?;
+    for reference in references {
+        let reference = reference.map_err(|error| error.to_string())?;
+        let Some(name) = reference.name() else {
+            continue;
+        };
+        let Some(change_id) = name.strip_prefix(MERGED_REF_PREFIX) else {
+            continue;
+        };
+        if repo.find_reference(&integrated_ref(change_id)).is_ok() {
+            continue;
+        }
+        let base = reference_commit(repo, &base_ref(change_id))?;
+        let result = reference
+            .peel_to_commit()
+            .map_err(|error| error.to_string())?;
+        let base_tree = base.tree().map_err(|error| error.to_string())?;
+        let result_tree = result.tree().map_err(|error| error.to_string())?;
+        let agent_paths = changed_paths(repo, Some(&base_tree), &result_tree)?;
+        if !agent_paths
+            .iter()
+            .any(|path| committed_paths.contains(path))
+        {
+            continue;
+        }
+        let mut agents = agent_provenance_from_message(base.message().unwrap_or_default());
+        if let Some(agent) = agents.pop() {
+            contributions.push(agent);
+        }
+    }
+    contributions.sort_by(|left, right| left.change_id.cmp(&right.change_id));
+    Ok(contributions)
+}
+
+pub(super) fn mark_agent_contributions_committed(
+    repo: &Repository,
+    commit_oid: Oid,
+    contributions: &[AgentProvenance],
+) {
+    for contribution in contributions {
+        if let Err(error) = repo.reference(
+            &integrated_ref(&contribution.change_id),
+            commit_oid,
+            true,
+            "Record portable CoWiki Agent provenance",
+        ) {
+            eprintln!(
+                "CoWiki committed Agent Change '{}' but could not record its local integration marker: {error}",
+                contribution.change_id
+            );
+        }
+    }
+}
+
+fn changed_paths(
+    repo: &Repository,
+    old_tree: Option<&git2::Tree<'_>>,
+    new_tree: &git2::Tree<'_>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let diff = repo
+        .diff_tree_to_tree(old_tree, Some(new_tree), None)
+        .map_err(|error| error.to_string())?;
+    let mut paths = BTreeSet::new();
+    for delta in diff.deltas() {
+        if let Some(path) = delta.old_file().path() {
+            paths.insert(path.to_path_buf());
+        }
+        if let Some(path) = delta.new_file().path() {
+            paths.insert(path.to_path_buf());
+        }
+    }
+    Ok(paths)
+}
+
+/// Enforce OKF v0.3 Agent-Edit Trust Reset on any concept page touched by an
+/// Agent Change that still carries human verification (`verified: true` or
+/// `trust_tier: human_verified`). Pages without verification metadata are left
+/// untouched byte-for-byte.
+fn apply_okf_trust_reset_on_agent_paths(
+    space_root: &Path,
+    agent_paths: &BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    for relative in agent_paths {
+        if crate::okf::DocumentKind::from_path(relative) != crate::okf::DocumentKind::Concept {
+            continue;
+        }
+        if relative
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            continue;
+        }
+        let rel_str = relative.to_string_lossy();
+        let Ok((_, target)) = crate::okf::safe_resolve_under_space(space_root, &rel_str) else {
+            continue;
+        };
+        let is_regular = std::fs::symlink_metadata(&target)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if !is_regular {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&target) else {
+            continue;
+        };
+        let metadata = crate::okf::parse_metadata(&content);
+        if !metadata.is_human_verified() {
+            continue;
+        }
+        let fallback_title = relative
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let reset = crate::okf::apply_agent_edit_trust_reset(&content, &fallback_title, &[], None)?;
+        if reset != content {
+            std::fs::write(&target, reset).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn warn_cleanup_failure(change_id: &str, error: &str) {
     eprintln!(
         "CoWiki closed Agent Change '{change_id}' but could not clean its worktree; cleanup will retry when Reviews reload: {error}"
     );
 }
 
-fn snapshot_worktree(repo: &Repository) -> Result<Oid, String> {
+fn restore_agent_snapshot_bytes(root: &Path) -> Result<(), String> {
+    let repo = Repository::open(root).map_err(|error| error.to_string())?;
+    let index = repo.index().map_err(|error| error.to_string())?;
+    for entry in index.iter() {
+        if entry.mode & 0o170000 != 0o100000 {
+            continue;
+        }
+        let Some(relative) = std::str::from_utf8(&entry.path)
+            .ok()
+            .and_then(|path| safe_repo_path(path).ok())
+        else {
+            continue;
+        };
+        let actual = read_optional_file_no_follow(root, relative)?;
+        let blob = repo
+            .find_blob(entry.id)
+            .map_err(|error| error.to_string())?;
+        if actual.as_deref() != Some(blob.content()) {
+            write_optional_file_cas(root, relative, actual.as_deref(), Some(blob.content()))?;
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_worktree(repo: &Repository, cache: &SnapshotCache) -> Result<Oid, String> {
     let root = repo
         .workdir()
-        .ok_or_else(|| "Git worktree has no working directory".to_string())?;
-    let head = repo
+        .ok_or("Git worktree has no working directory")?;
+    let root_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let head_tree = repo
         .head()
-        .and_then(|head| head.peel_to_commit())
+        .and_then(|head| head.peel_to_tree())
         .map_err(|error| error.to_string())?;
-    let head_tree = head.tree().map_err(|error| error.to_string())?;
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false);
+    // Status lists untracked files and refreshes libgit2's cached index. It is
+    // not used to invalidate the raw-byte cache: on Windows a normal checkout
+    // can rewrite every file's line endings and mtime, making status report
+    // pages as modified although their bytes are back to the snapshot's.
+    let changed = repo
+        .statuses(Some(&mut options))
+        .map_err(|error| error.to_string())?
+        .iter()
+        .filter_map(|status| {
+            status
+                .path()
+                .and_then(|path| safe_repo_path(path).ok())
+                .map(Path::to_path_buf)
+        })
+        .collect::<BTreeSet<_>>();
     // This is a detached in-memory view of the repository's index. It is
     // deliberately never written, so staged user state remains byte-for-byte
     // untouched while libgit2 writes only new blob/tree objects.
@@ -476,29 +687,76 @@ fn snapshot_worktree(repo: &Repository) -> Result<Oid, String> {
     index
         .read_tree(&head_tree)
         .map_err(|error| error.to_string())?;
-    let mut options = StatusOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false);
-    let statuses = repo
-        .statuses(Some(&mut options))
-        .map_err(|error| error.to_string())?;
-    for status in statuses.iter() {
-        let Some(relative) = status.path() else {
+    let mut paths = index
+        .iter()
+        .filter_map(|entry| String::from_utf8(entry.path).ok())
+        .filter_map(|path| safe_repo_path(&path).ok().map(Path::to_path_buf))
+        .collect::<BTreeSet<_>>();
+    paths.extend(changed);
+
+    let mut cache_guard = cache
+        .lock()
+        .map_err(|_| "snapshot cache is unavailable".to_string())?;
+    let entries = cache_guard.entry(root_key).or_default();
+    // A file written within one timestamp tick of the moment its bytes were
+    // read is treated as racy and read again: a same-size edit inside that
+    // tick keeps both size and mtime.
+    let racy_window = std::time::Duration::from_millis(50);
+    let mut seen = BTreeSet::new();
+    for relative in paths {
+        seen.insert(relative.clone());
+        let full = root.join(&relative);
+        let Ok(metadata) = std::fs::symlink_metadata(&full) else {
+            let _ = index.remove_path(&relative);
+            entries.remove(&relative);
             continue;
         };
-        let Ok(relative) = safe_repo_path(relative) else {
-            continue;
-        };
-        if std::fs::symlink_metadata(root.join(relative)).is_ok() {
-            index
-                .add_path(relative)
-                .map_err(|error| error.to_string())?;
+        if metadata.is_file() {
+            // Reuse the raw blob written last time while the file's stat
+            // fingerprint is unchanged and it was not racy when recorded. The
+            // blob represents the filesystem bytes, not the HEAD blob (which
+            // may be normalized), so an untouched page keeps its raw bytes
+            // without being read or hashed again.
+            let modified = metadata.modified().ok();
+            let fingerprint_matches = entries.get(&relative).is_some_and(|cached| {
+                cached.size == metadata.len()
+                    && cached.modified == modified
+                    && index.get_path(&relative, 0).is_some()
+                    && modified.is_some_and(|modified| {
+                        cached
+                            .recorded_at
+                            .duration_since(modified)
+                            .is_ok_and(|age| age >= racy_window)
+                    })
+            });
+            if fingerprint_matches {
+                if let Some(cached) = entries.get(&relative) {
+                    let mut entry = index
+                        .get_path(&relative, 0)
+                        .ok_or("snapshot entry is missing")?;
+                    entry.id = cached.blob;
+                    index.add(&entry).map_err(|error| error.to_string())?;
+                    continue;
+                }
+            }
+            add_worktree_bytes_to_index(repo, &mut index, root, &relative)?;
+            if let Some(entry) = index.get_path(&relative, 0) {
+                entries.insert(
+                    relative,
+                    CachedSnapshotFile {
+                        blob: entry.id,
+                        size: metadata.len(),
+                        modified,
+                        recorded_at: std::time::SystemTime::now(),
+                    },
+                );
+            }
         } else {
-            let _ = index.remove_path(relative);
+            entries.remove(&relative);
+            add_worktree_bytes_to_index(repo, &mut index, root, &relative)?;
         }
     }
+    entries.retain(|path, _| seen.contains(path));
     index.write_tree().map_err(|error| error.to_string())
 }
 
@@ -888,6 +1146,10 @@ fn merged_ref(change_id: &str) -> String {
 
 fn discarded_ref(change_id: &str) -> String {
     format!("{DISCARDED_REF_PREFIX}{change_id}")
+}
+
+fn integrated_ref(change_id: &str) -> String {
+    format!("{INTEGRATED_REF_PREFIX}{change_id}")
 }
 
 fn worktree_name(change_id: &str) -> String {

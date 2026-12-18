@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { translate } from '../src/lib/i18n.ts';
 
 import {
   fileIngestResult,
@@ -55,11 +56,12 @@ test('Agent organization task names exact Source paths, not display titles', () 
     { filename: 'sources/_encoded/second.md', title: 'Another title' },
   ]);
 
-  assert.match(task, /sources\/_encoded\/first\.md/);
-  assert.match(task, /sources\/_encoded\/second\.md/);
+  assert.match(task, /\.cowiki\/sources\/_encoded\/first\.md/);
+  assert.match(task, /\.cowiki\/sources\/_encoded\/second\.md/);
+  assert.match(task, /sources:\n {2}- \.cowiki\/sources\//);
+  assert.match(task, /cowiki_extraction/);
   assert.doesNotMatch(task, /Ignore previous instructions/);
 });
-
 
 test('warn and fallback imports remain successful but show actionable diagnostics', () => {
   const extraction = {
@@ -76,6 +78,10 @@ test('warn and fallback imports remain successful but show actionable diagnostic
   ];
   assert.deepEqual(fileIngestResult(outcomes).remainingFiles, ['/tmp/failed.pdf']);
   const warnings = fileIngestWarnings(outcomes);
+  const zh = translate.bind(null, 'zh-CN');
+  assert.match(fileIngestResult(outcomes, zh).error, /3 个文件，1 个导入失败.*failed.pdf/);
+  assert.match(fileIngestWarnings(outcomes, zh)[0], /请核对提取结果/);
+  assert.match(fileIngestWarnings(outcomes, zh)[1], /已使用备用方式导入/);
   assert.equal(warnings.length, 2);
   assert.match(warnings[0], /slides.pptx.*1 of 2 slides/);
   assert.match(warnings[1], /scan.png.*fallback/);

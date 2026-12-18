@@ -29,8 +29,24 @@ export function listPages(spaceSlug: string): Promise<PageMeta[]> {
   return invoke('local_list_pages', { spaceSlug });
 }
 
+/** A page and when its file last changed on this device (Unix seconds). */
+export interface RecentPage {
+  path: string;
+  title: string;
+  modifiedAt: number;
+}
+
+/** Pages whose files changed most recently, newest first. */
+export function recentPages(spaceSlug: string, limit: number): Promise<RecentPage[]> {
+  return invoke('local_recent_pages', { spaceSlug, limit });
+}
+
 export function getPage(spaceSlug: string, conceptId: string): Promise<PageFull> {
   return invoke('local_get_page', { spaceSlug, pageSlug: conceptId });
+}
+
+export function readHtmlAsset(spaceSlug: string, documentPath: string, assetPath: string): Promise<number[]> {
+  return invoke('local_read_html_asset', { spaceSlug, documentPath, assetPath });
 }
 
 export function listPageComments(spaceSlug: string, pageSlug: string): Promise<PageCommentsResponse> {
@@ -126,8 +142,18 @@ export function createCheckpoint(spaceSlug: string, name?: string): Promise<Chec
   return invoke('local_create_checkpoint', { spaceSlug, name });
 }
 
-export function createAgentChange(spaceSlug: string, agentName: string): Promise<AgentChange> {
-  return invoke('local_create_agent_change', { spaceSlug, agentName });
+/** Saves a checkpoint once the draft has been quiet for `settleSeconds`; null otherwise. */
+export function autoCheckpoint(spaceSlug: string, settleSeconds: number): Promise<Checkpoint | null> {
+  return invoke('local_auto_checkpoint', { spaceSlug, settleSeconds });
+}
+
+/** Turn automatic checkpoints (including the one on quit) on or off for this device. */
+export function setAutoCheckpoint(enabled: boolean): Promise<void> {
+  return invoke('local_set_auto_checkpoint', { enabled });
+}
+
+export function createAgentChange(spaceSlug: string, title: string, agentName = title): Promise<AgentChange> {
+  return invoke('local_create_agent_change', { spaceSlug, title, agentName });
 }
 
 export function probeAgent(agent: AgentKind): Promise<AgentReadiness> {
@@ -146,15 +172,102 @@ export function discardAgentChange(spaceSlug: string, changeId: string): Promise
   return invoke('local_discard_agent_change', { spaceSlug, changeId });
 }
 
+export interface HybridSearchOptions {
+  tokenBudget?: number;
+  maxHops?: number;
+  seedTopK?: number;
+  includeBacklinks?: boolean;
+  excludeRetired?: boolean;
+  followRedirects?: boolean;
+  useOkfGovernance?: boolean;
+  useLexical?: boolean;
+  useVector?: boolean;
+  useGraphExpansion?: boolean;
+  scopeFilter?: string;
+  asOfDate?: string;
+}
+
+export interface HybridEvidenceItem {
+  unitId: string;
+  pagePath: string;
+  slug: string;
+  pageTitle: string;
+  sectionHeading: string;
+  headingPath: string;
+  citation: string;
+  text: string;
+  tokenCount: number;
+  score: number;
+  retrievalChannel: string;
+  viaLinkFrom: string | null;
+  docType: string;
+  status: string;
+  trustTier: string;
+  verified: boolean;
+  staleAfter: string | null;
+  isStale: boolean;
+  redirectTo: string | null;
+  redirectedFrom: string | null;
+  sources: string[];
+}
+
+export interface HybridSearchResult {
+  query: string;
+  tokenBudget: number;
+  tokensUsed: number;
+  status: string;
+  embeddingModel: string;
+  latencyMs: number;
+  filteredRetiredCount: number;
+  followedRedirects: Array<{ from: string; to: string }>;
+  exploredEdges: Array<{ fromPage: string; toPage: string; direction: string; hop: number }>;
+  evidence: HybridEvidenceItem[];
+}
+
+export interface OkfValidationIssue {
+  code: string;
+  severity: 'error' | 'warning' | string;
+  rfcLevel: 'MUST' | 'SHOULD' | string;
+  path: string;
+  message: string;
+}
+
+export interface OkfValidationReport {
+  okfVersion: string | null;
+  valid: boolean;
+  checkedFiles: number;
+  errorCount: number;
+  warningCount: number;
+  summaryByCode: Record<string, number>;
+  issues: OkfValidationIssue[];
+}
+
 export function search(spaceSlug: string, query: string, limit: number): Promise<SearchResponse> {
   return invoke('local_search', { spaceSlug, query, limit });
+}
+
+export function hybridSearch(
+  spaceSlug: string,
+  query: string,
+  options?: HybridSearchOptions,
+): Promise<HybridSearchResult> {
+  return invoke('local_hybrid_search', { spaceSlug, query, options });
 }
 
 export function listBrokenLinks(spaceSlug: string): Promise<BrokenLink[]> {
   return invoke('local_list_broken_links', { spaceSlug });
 }
 
-export function renamePath(spaceSlug: string, from: string, to: string): Promise<void> {
+export function validateOkf(
+  spaceSlug: string,
+  asOf?: string,
+  checkLinks = true,
+): Promise<OkfValidationReport> {
+  return invoke('local_validate_okf', { spaceSlug, asOf, checkLinks });
+}
+
+/** Resolves to the number of pages whose links were updated. */
+export function renamePath(spaceSlug: string, from: string, to: string): Promise<number> {
   return invoke('local_rename_path', { spaceSlug, from, to });
 }
 
@@ -233,4 +346,104 @@ export function continueCloudRebase(spaceSlug: string): Promise<CloudSyncResult>
 
 export function abortCloudRebase(spaceSlug: string): Promise<CloudSyncResult> {
   return invoke<CloudSyncResult>('cloud_rebase_abort', { spaceSlug });
+}
+
+export function readSpaceConfig(spaceSlug: string): Promise<unknown | null> {
+  return invoke('local_read_space_config', { spaceSlug });
+}
+
+export function writeSpaceConfig(spaceSlug: string, config: Record<string, unknown>): Promise<void> {
+  return invoke('local_write_space_config', { spaceSlug, config });
+}
+
+export interface TaskSource {
+  path: string;
+  content: string;
+}
+
+export function listTaskSources(spaceSlug: string): Promise<TaskSource[]> {
+  return invoke('local_list_task_sources', { spaceSlug });
+}
+
+export interface AssetBytes {
+  path: string;
+  mime: string;
+  bytes: number[];
+}
+
+export function readAsset(spaceSlug: string, fromPath: string, target: string): Promise<AssetBytes> {
+  return invoke('local_read_asset', { spaceSlug, fromPath, target });
+}
+
+export interface ObsidianVaultReport {
+  vaultPath: string;
+  vaultName: string;
+  markdownFiles: number;
+  attachmentFiles: number;
+  otherFiles: number;
+  folders: number;
+  totalBytes: number;
+  attachmentTypes: Record<string, number>;
+  wikilinks: number;
+  markdownLinks: number;
+  embeds: number;
+  headingLinks: number;
+  blockLinks: number;
+  blockIds: number;
+  unresolvedLinks: number;
+  unresolvedExamples: string[];
+  tags: number;
+  taskLines: number;
+  filesWithFrontmatter: number;
+  invalidFrontmatter: string[];
+  callouts: number;
+  dataviewBlocks: number;
+  tasksQueryBlocks: number;
+  templaterFiles: string[];
+  excalidrawFiles: number;
+  canvasFiles: number;
+  duplicateNames: Array<{ name: string; paths: string[] }>;
+  duplicateNameCount: number;
+  reservedNames: string[];
+  nonUtf8Files: string[];
+  topLevelSourcesFolder: boolean;
+  symlinksSkipped: number;
+  largeFiles: number;
+  largeFileBytes: number;
+  largeFileExamples: string[];
+  markdownPaths: string[];
+  dailyNotes: unknown | null;
+  templatesFolder: string | null;
+  attachmentFolder: string | null;
+  linkFormat: string | null;
+  communityPlugins: string[];
+}
+
+export function scanObsidianVault(vaultPath: string): Promise<ObsidianVaultReport> {
+  return invoke('obsidian_scan_vault', { vaultPath });
+}
+
+export function importObsidianVault(options: {
+  name: string;
+  slug: string;
+  sourcePath: string;
+  destinationPath: string;
+  spaceConfig: Record<string, unknown>;
+  reportMarkdown: string;
+}): Promise<Workspace> {
+  return invoke('obsidian_import_vault', options);
+}
+
+/** Pages that may contain flashcards (Logseq #card blocks). */
+export function listCardSources(spaceSlug: string): Promise<TaskSource[]> {
+  return invoke('local_list_card_sources', { spaceSlug });
+}
+
+/** This person's review history for a Space; stored with the app, not in the Space. */
+export function readCardReviews(spaceSlug: string): Promise<unknown> {
+  return invoke('local_read_card_reviews', { spaceSlug });
+}
+
+export function writeCardReviews(spaceSlug: string, state: object): Promise<void> {
+  return invoke('local_write_card_reviews', { spaceSlug, state });
 }

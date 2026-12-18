@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { GitBranch, GitCommitHorizontal } from 'lucide-react';
+import { Bot, FilePenLine } from 'lucide-react';
 
 import {
   getLocalWorkingDiff,
@@ -7,7 +7,8 @@ import {
   type AgentChange,
   type FileDiff,
 } from '@/api';
-import { C } from '@/lib/design';
+import { shortAgo } from '@/lib/agent-session';
+import { useI18n } from '@/lib/I18nContext';
 import { ReviewInbox, ReviewInboxRow } from './ReviewInbox';
 import {
   localReviewSelectionForRow,
@@ -26,6 +27,7 @@ export function LocalReviewInbox({
   refreshKey,
   onOpen,
 }: LocalReviewInboxProps) {
+  const { t, tl, intl } = useI18n();
   const [draftDiffs, setDraftDiffs] = useState<FileDiff[] | null>(null);
   const [changes, setChanges] = useState<AgentChange[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +51,6 @@ export function LocalReviewInbox({
 
   return (
     <ReviewInbox
-      description="Checkpoint the Current Draft or review isolated Agent Changes."
       error={error}
       loading={draftDiffs == null || changes == null}
     >
@@ -59,31 +60,31 @@ export function LocalReviewInbox({
             return (
               <ReviewInboxRow
                 key={row.id}
-                title="Current Draft"
-                subtitle="Working tree · compared with the latest checkpoint"
-                status={draftDiffs.length ? 'Uncheckpointed' : 'Clean'}
-                files={draftDiffs.length}
+                title={t('Current Draft')}
+                status={draftDiffs.length ? undefined : t('No changes')}
+                files={draftDiffs.length || undefined}
                 additions={sum(draftDiffs, 'additions')}
                 deletions={sum(draftDiffs, 'deletions')}
                 first={index === 0}
-                icon={<GitCommitHorizontal size={17} color={C.faint} />}
+                icon={<FilePenLine size={16} />}
                 onOpen={() => onOpen(localReviewSelectionForRow(row))}
               />
             );
           }
           const change = row.change;
+          const status = statusLabel(change.status);
           return (
             <ReviewInboxRow
               key={row.id}
               title={change.title}
-              subtitle={`agent/${change.id.slice(0, 8)} → Current Draft`}
-              status={statusLabel(change.status)}
+              subtitle={shortAgo(change.createdAt * 1000, undefined, intl)}
+              status={status ? tl(status) : undefined}
               statusTone={change.status === 'needsResolution' ? 'danger' : 'muted'}
               files={change.diffs.length}
               additions={sum(change.diffs, 'additions')}
               deletions={sum(change.diffs, 'deletions')}
               first={index === 0}
-              icon={<GitBranch size={17} color={C.faint} />}
+              icon={<Bot size={16} />}
               onOpen={() => onOpen(localReviewSelectionForRow(row))}
             />
           );
@@ -97,12 +98,13 @@ function sum(diffs: FileDiff[], field: 'additions' | 'deletions'): number {
   return diffs.reduce((total, diff) => total + diff[field], 0);
 }
 
-function statusLabel(status: AgentChange['status']): string {
+/** An open change says nothing extra; the others say what happened. */
+function statusLabel(status: AgentChange['status']): string | undefined {
   switch (status) {
     case 'needsResolution': return 'Needs resolution';
     case 'merged': return 'Merged';
     case 'discarded': return 'Discarded';
-    default: return 'Open';
+    default: return undefined;
   }
 }
 

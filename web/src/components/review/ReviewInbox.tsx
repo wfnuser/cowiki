@@ -1,7 +1,9 @@
 import { ChevronRight } from 'lucide-react';
 
 import { InlineFeedback } from '@/components/ui/inline-feedback';
-import { C } from '@/lib/design';
+import { ViewEmpty, ViewHeader } from '@/components/ui/view-header';
+import { useI18n } from '@/lib/I18nContext';
+import { cn } from '@/lib/utils';
 
 export function ReviewInbox({
   action,
@@ -13,61 +15,33 @@ export function ReviewInbox({
 }: {
   action?: React.ReactNode;
   children?: React.ReactNode;
-  description: string;
+  description?: string;
   empty?: string;
   error?: string | null;
   loading?: boolean;
 }) {
+  const { t } = useI18n();
   return (
-    <div>
-      <div style={{
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'space-between',
-        gap: 16,
-        marginBottom: 20,
-      }}>
-        <div>
-          <h1 className="page-title" style={{ marginBottom: 5 }}>Reviews</h1>
-          <p style={{ color: C.muted, fontSize: 13, margin: 0 }}>{description}</p>
-        </div>
-        {action}
-      </div>
+    <section style={{ width: 'min(860px, 100%)' }}>
+      <ViewHeader title={t('Reviews')} description={description} actions={action} />
 
-      {error && <InlineFeedback className="mb-4" title="Could not load Reviews" description={error} />}
+      {error && <InlineFeedback className="mb-4" title={t('Could not load Reviews')} description={error} />}
       {loading ? (
-        <p style={{ color: C.muted, fontSize: 14 }}>Loading Reviews…</p>
+        <ViewEmpty>{t('Loading…')}</ViewEmpty>
       ) : children ? (
-        <div style={{
-          border: `1px solid ${C.line}`,
-          borderRadius: 12,
-          overflow: 'hidden',
-          background: C.panel,
-        }}>
-          {children}
-        </div>
+        <ul aria-label={t('Reviews')} className="view-list">{children}</ul>
       ) : (
-        <div style={{
-          padding: 32,
-          textAlign: 'center',
-          color: C.muted,
-          fontSize: 14,
-          border: `1px solid ${C.line}`,
-          borderRadius: 10,
-          background: C.panel,
-        }}>
-          {empty ?? 'No reviews yet.'}
-        </div>
+        <ViewEmpty>{empty ?? t('No reviews yet.')}</ViewEmpty>
       )}
-    </div>
+    </section>
   );
 }
 
+/** One change to review: what it is, then how big it is; a status only when it asks for something. */
 export function ReviewInboxRow({
   additions,
   deletions,
   files,
-  first,
   icon,
   onOpen,
   status,
@@ -79,75 +53,40 @@ export function ReviewInboxRow({
   additions?: number;
   deletions?: number;
   files?: number;
-  first: boolean;
+  /** Kept for callers; rows are separated by space, not rules. */
+  first?: boolean;
   icon: React.ReactNode;
   onOpen: () => void;
-  status: string;
+  /** Leave out the ordinary state ("Open"); say only what differs. */
+  status?: string;
   statusTone?: 'muted' | 'danger';
-  subtitle: string;
+  /** A second thing about the change, shown after its title (an author, a time). */
+  subtitle?: string;
   title: string;
   trailing?: React.ReactNode;
 }) {
+  const { t } = useI18n();
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 12,
-        width: '100%',
-        minWidth: 0,
-        padding: '15px 17px',
-        border: 0,
-        borderTop: first ? 'none' : `1px solid ${C.line}`,
-        background: C.panel,
-        textAlign: 'left',
-        cursor: 'pointer',
-      }}
-      onMouseEnter={(event) => { event.currentTarget.style.background = C.sidebar; }}
-      onMouseLeave={(event) => { event.currentTarget.style.background = C.panel; }}
-    >
-      {icon}
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{
-          fontSize: 14.5,
-          fontWeight: 650,
-          color: C.ink,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}>
+    <li>
+      <button type="button" onClick={onOpen} className="view-row group">
+        <span className="view-row-icon">{icon}</span>
+        <span className="view-row-title">
           {title}
-        </div>
-        <div style={{
-          marginTop: 3,
-          fontSize: 12.5,
-          color: C.muted,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}>
-          {subtitle}
-        </div>
-      </div>
-      {files != null && additions != null && deletions != null && (
-        <span style={{ color: C.muted, fontSize: 12, whiteSpace: 'nowrap' }}>
-          {files} file{files === 1 ? '' : 's'} ·{' '}
-          <span style={{ color: C.green }}>+{additions}</span> ·{' '}
-          <span style={{ color: C.red }}>−{deletions}</span>
+          {subtitle && <span className="view-row-detail">{subtitle}</span>}
         </span>
-      )}
-      <span style={{
-        fontSize: 11.5,
-        fontWeight: 650,
-        color: statusTone === 'danger' ? C.red : C.muted,
-        whiteSpace: 'nowrap',
-      }}>
-        {status}
-      </span>
-      {trailing}
-      <ChevronRight size={15} color={C.faint} />
-    </button>
+        {status && (
+          <span className={cn('view-row-meta', statusTone === 'danger' && 'font-medium text-red')}>{status}</span>
+        )}
+        {files != null && additions != null && deletions != null && (
+          <span className="view-row-meta">
+            {t(files === 1 ? '{count} file' : '{count} files', { count: files })}
+            <span className={cn('ml-2', additions ? 'text-green' : 'text-text-faint')}>+{additions}</span>
+            <span className={cn('ml-1', deletions ? 'text-red' : 'text-text-faint')}>−{deletions}</span>
+          </span>
+        )}
+        {trailing}
+        <ChevronRight size={14} className="-mr-1 shrink-0 text-text-faint opacity-0 transition-opacity group-hover:opacity-100" />
+      </button>
+    </li>
   );
 }

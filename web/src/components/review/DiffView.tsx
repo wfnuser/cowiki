@@ -1,11 +1,14 @@
 import { useState, useCallback } from 'react';
+import { isSubmitEnter } from '@/lib/ime';
 import { MessageSquare, Check, ChevronDown, ChevronRight, Send, X, FileText, Pencil } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { FileDiff, DiffHunk, DiffLine, ReviewComment } from '../../api';
 import { C, fonts } from '@/lib/design';
+import { useI18n } from '@/lib/I18nContext';
 import { reviewPreviewPanes, type ReviewPreviewPane } from '@/lib/review-preview';
 import { timeAgo } from '../../lib/time';
+import { hunkLabel } from '@/lib/diff-label';
 
 const mono = fonts.mono;
 
@@ -17,11 +20,13 @@ function fileStatus(f: FileDiff): 'added' | 'deleted' | 'modified' {
   return 'modified';
 }
 
-const statusColors: Record<string, { bg: string; fg: string }> = {
-  added: { bg: C.greenBg, fg: C.green },
-  deleted: { bg: C.redBg, fg: C.red },
-  modified: { bg: C.amberSoft, fg: C.amber },
+/** A new or removed file says so in its colour; an edited one says nothing. */
+const statusColors: Record<string, string | null> = {
+  added: C.green,
+  deleted: C.red,
+  modified: null,
 };
+
 
 /* ── Inline comment thread ── */
 function CommentThread({
@@ -35,6 +40,7 @@ function CommentThread({
   onUnresolve?: (id: string) => void;
   onReply?: (body: string, parentId: string) => void;
 }) {
+  const { t } = useI18n();
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [replyBody, setReplyBody] = useState('');
 
@@ -53,26 +59,26 @@ function CommentThread({
             <div style={{
               width: 20, height: 20, borderRadius: '50%', background: C.rail,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: 10, fontWeight: 600, color: C.ink2,
+              fontSize: 11, fontWeight: 600, color: C.ink2,
             }}>
               {c.user_id.slice(0, 1).toUpperCase()}
             </div>
             <span style={{ fontSize: 12, fontWeight: 600, color: C.ink }}>{c.user_id.slice(0, 8)}</span>
             <span style={{ fontSize: 11, color: C.muted }}>{timeAgo(c.created_at)}</span>
-            {c.resolved && <span style={{ fontSize: 10, color: C.green, fontWeight: 500 }}>Resolved</span>}
+            {c.resolved && <span style={{ fontSize: 11, color: C.green, fontWeight: 500 }}>{t('Resolved')}</span>}
           </div>
           <div style={{ fontSize: 13, color: C.ink2, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>{c.body}</div>
           <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
             {!c.resolved && onResolve && (
               <button onClick={() => onResolve(c.id)} style={smallBtn}>
-                <Check size={11} /> Resolve
+                <Check size={11} /> {t('Resolve')}
               </button>
             )}
             {c.resolved && onUnresolve && (
-              <button onClick={() => onUnresolve(c.id)} style={smallBtn}>Unresolve</button>
+              <button onClick={() => onUnresolve(c.id)} style={smallBtn}>{t('Unresolve')}</button>
             )}
             {onReply && (
-              <button onClick={() => setReplyTo(replyTo === c.id ? null : c.id)} style={smallBtn}>Reply</button>
+              <button onClick={() => setReplyTo(replyTo === c.id ? null : c.id)} style={smallBtn}>{t('Reply')}</button>
             )}
           </div>
           {replyTo === c.id && (
@@ -80,8 +86,8 @@ function CommentThread({
               <input
                 value={replyBody}
                 onChange={(e) => setReplyBody(e.target.value)}
-                placeholder="Reply..."
-                onKeyDown={(e) => e.key === 'Enter' && handleReply(c.id)}
+                placeholder={t('Reply...')}
+                onKeyDown={(e) => isSubmitEnter(e) && handleReply(c.id)}
                 style={{ flex: 1, fontSize: 12, padding: '4px 8px', border: `1px solid ${C.line}`, borderRadius: 4, outline: 'none', background: C.panel }}
               />
               <button onClick={() => handleReply(c.id)} style={{ ...smallBtn, color: C.accent }}>
@@ -98,7 +104,7 @@ function CommentThread({
 const smallBtn: React.CSSProperties = {
   background: 'none', border: 'none', cursor: 'pointer',
   fontSize: 11, color: C.muted, display: 'flex', alignItems: 'center', gap: 3,
-  padding: '2px 4px', borderRadius: 3,
+  padding: '2px 4px', borderRadius: 4,
 };
 
 /* ── New comment composer (appears when clicking line gutter) ── */
@@ -109,6 +115,7 @@ function CommentComposer({
   onSubmit: (body: string) => void;
   onCancel: () => void;
 }) {
+  const { t } = useI18n();
   const [body, setBody] = useState('');
 
   return (
@@ -118,7 +125,14 @@ function CommentComposer({
           <textarea
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            placeholder="Write a comment..."
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+              else if ((e.metaKey || e.ctrlKey) && isSubmitEnter(e) && body.trim()) {
+                e.preventDefault();
+                onSubmit(body.trim());
+              }
+            }}
+            placeholder={t('Write a comment...')}
             autoFocus
             rows={3}
             style={{
@@ -129,7 +143,7 @@ function CommentComposer({
           />
           <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', marginTop: 6 }}>
             <button onClick={onCancel} style={{ ...smallBtn, fontSize: 12, padding: '4px 10px', border: `1px solid ${C.line}`, borderRadius: 4 }}>
-              <X size={12} /> Cancel
+              <X size={12} /> {t('Cancel')}
             </button>
             <button
               onClick={() => body.trim() && onSubmit(body.trim())}
@@ -140,7 +154,7 @@ function CommentComposer({
                 opacity: body.trim() ? 1 : 0.5, display: 'flex', alignItems: 'center', gap: 4,
               }}
             >
-              <MessageSquare size={12} /> Comment
+              <MessageSquare size={12} /> {t('Comment')}
             </button>
           </div>
         </div>
@@ -154,6 +168,7 @@ function HunkView({
   hunk,
   filePath,
   comments,
+  canComment,
   composingLine,
   onStartComment,
   onCancelComment,
@@ -165,6 +180,7 @@ function HunkView({
   hunk: DiffHunk;
   filePath: string;
   comments: ReviewComment[];
+  canComment: boolean;
   composingLine: number | null;
   onStartComment: (line: number) => void;
   onCancelComment: () => void;
@@ -173,6 +189,7 @@ function HunkView({
   onUnresolve?: (id: string) => void;
   onReply?: (body: string, parentId: string) => void;
 }) {
+  const { t } = useI18n();
   const lineComments = (line: DiffLine): ReviewComment[] => {
     const ln = line.kind === 'del' ? line.old_line : line.new_line;
     if (ln == null) return [];
@@ -183,11 +200,11 @@ function HunkView({
     <>
       {/* Hunk header */}
       <tr>
-        <td colSpan={4} style={{
-          background: C.blueSoft, color: C.muted, fontSize: 12, fontFamily: mono,
-          padding: '4px 12px', borderBottom: `1px solid ${C.line}`,
+        <td colSpan={4} title={hunk.header} style={{
+          background: C.bg, color: C.faint, fontSize: 12,
+          padding: '4px 12px', borderBottom: `1px solid ${C.lineSoft}`,
         }}>
-          {hunk.header}
+          {hunkLabel(hunk.header)}
         </td>
       </tr>
       {hunk.lines.map((line, i) => {
@@ -202,23 +219,23 @@ function HunkView({
             <tr style={{ background: bgColor }}>
               {/* Old line number */}
               <td
-                onClick={() => ln != null && onStartComment(ln)}
+                onClick={canComment ? () => ln != null && onStartComment(ln) : undefined}
                 style={{
-                  ...gutterStyle, background: gutterBg, cursor: 'pointer',
+                  ...gutterStyle, background: gutterBg, cursor: canComment ? 'pointer' : undefined,
                   borderRight: `1px solid ${C.line}`,
                 }}
-                title="Click to comment"
+                title={canComment ? t('Click to comment') : undefined}
               >
                 {line.old_line ?? ''}
               </td>
               {/* New line number */}
               <td
-                onClick={() => ln != null && onStartComment(ln)}
+                onClick={canComment ? () => ln != null && onStartComment(ln) : undefined}
                 style={{
-                  ...gutterStyle, background: gutterBg, cursor: 'pointer',
+                  ...gutterStyle, background: gutterBg, cursor: canComment ? 'pointer' : undefined,
                   borderRight: `1px solid ${C.line}`,
                 }}
-                title="Click to comment"
+                title={canComment ? t('Click to comment') : undefined}
               >
                 {line.new_line ?? ''}
               </td>
@@ -247,7 +264,7 @@ function HunkView({
               </tr>
             )}
             {/* Comment composer */}
-            {composingLine === ln && ln != null && (
+            {canComment && composingLine === ln && ln != null && (
               <CommentComposer
                 onSubmit={(body) => onSubmitComment(body, ln)}
                 onCancel={onCancelComment}
@@ -302,6 +319,7 @@ function FileDiffCard({
   onReply?: (body: string, parentId: string) => void;
   onEditSave?: (path: string, content: string) => Promise<void>;
 }) {
+  const { t, tl } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const [composingLine, setComposingLine] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
@@ -340,7 +358,7 @@ function FileDiffCard({
   };
 
   return (
-    <div style={{ border: `1px solid ${C.line}`, borderRadius: 12, overflow: 'hidden', background: C.panel }}>
+    <div style={{ border: `1px solid ${C.line}`, borderRadius: 8, overflow: 'hidden', background: C.panel }}>
       {/* File header */}
       <div
         onClick={() => setCollapsed(!collapsed)}
@@ -353,17 +371,12 @@ function FileDiffCard({
       >
         {collapsed ? <ChevronRight size={14} color={C.muted} /> : <ChevronDown size={14} color={C.muted} />}
         <FileText size={14} color={C.muted} />
-        <span style={{ fontFamily: mono, fontSize: 13, fontWeight: 550, color: C.ink }}>{file.path}</span>
-        <span style={{
-          fontSize: 11, padding: '1px 6px', borderRadius: 4, fontWeight: 600, letterSpacing: '0.03em',
-          textTransform: 'uppercase', background: sc.bg, color: sc.fg,
-        }}>
-          {status}
-        </span>
-        <span style={{ marginLeft: 'auto', fontSize: 12, color: C.muted }}>
-          <span style={{ color: C.green }}>+{file.additions}</span>
+        <span style={{ fontSize: 13, fontWeight: 500, color: C.ink }}>{file.path}</span>
+        {sc && <span style={{ fontSize: 12, color: sc }}>{tl(status[0]!.toUpperCase() + status.slice(1))}</span>}
+        <span style={{ marginLeft: 'auto', fontSize: 12, color: C.muted, fontVariantNumeric: 'tabular-nums' }}>
+          <span style={{ color: file.additions ? C.green : C.faint }}>+{file.additions}</span>
           {' '}
-          <span style={{ color: C.red }}>-{file.deletions}</span>
+          <span style={{ color: file.deletions ? C.red : C.faint }}>−{file.deletions}</span>
         </span>
         {onEditSave && file.new_content != null && !editing && (
           <button
@@ -375,7 +388,7 @@ function FileDiffCard({
               fontSize: 12, fontWeight: 550, cursor: 'pointer',
             }}
           >
-            <Pencil size={12} /> Edit
+            <Pencil size={12} /> {t('Edit')}
           </button>
         )}
       </div>
@@ -399,29 +412,29 @@ function FileDiffCard({
             background: C.bg, borderTop: `1px solid ${C.lineSoft}`,
           }}>
             <span style={{ fontSize: 12, color: C.faint }}>
-              Saves as a review fix on this submission — the diff below updates to include it.
+              {t('Saves as a review fix on this submission — the diff below updates to include it.')}
             </span>
             {editError && <span style={{ fontSize: 12, color: C.red }}>{editError}</span>}
             <button
               onClick={() => setEditing(false)}
               disabled={saving}
               style={{
-                marginLeft: 'auto', padding: '5px 12px', borderRadius: 6, fontSize: 12.5, fontWeight: 550,
+                marginLeft: 'auto', padding: '5px 12px', borderRadius: 6, fontSize: 13, fontWeight: 550,
                 border: `1px solid ${C.line}`, background: C.panel, color: C.ink2, cursor: 'pointer',
               }}
             >
-              Cancel
+              {t('Cancel')}
             </button>
             <button
               onClick={saveEdit}
               disabled={saving || draft === (file.new_content ?? '')}
               style={{
-                padding: '5px 14px', borderRadius: 6, fontSize: 12.5, fontWeight: 600,
+                padding: '5px 14px', borderRadius: 6, fontSize: 13, fontWeight: 600,
                 border: 'none', background: draft !== (file.new_content ?? '') ? C.accent : C.faint,
                 color: C.onAccent, cursor: 'pointer', opacity: saving ? 0.6 : 1,
               }}
             >
-              {saving ? 'Saving…' : 'Save review fix'}
+              {saving ? t('Saving…') : t('Save review fix')}
             </button>
           </div>
         </div>
@@ -433,7 +446,7 @@ function FileDiffCard({
             <RenderedPreview panes={previewPanes} />
           ) : (
             <div style={{ padding: 22, textAlign: 'center', color: C.muted, fontSize: 13 }}>
-              Rendered preview is available for text Markdown files.
+              {t('Rendered preview is available for text Markdown files.')}
             </div>
           )
         ) : <div style={{ overflowX: 'auto' }}>
@@ -448,7 +461,7 @@ function FileDiffCard({
               {file.hunks.length === 0 ? (
                 <tr>
                   <td colSpan={4} style={{ padding: 16, textAlign: 'center', color: C.muted, fontSize: 13 }}>
-                    No changes in this file
+                    {t('No changes in this file')}
                   </td>
                 </tr>
               ) : (
@@ -458,6 +471,7 @@ function FileDiffCard({
                     hunk={hunk}
                     filePath={file.path}
                     comments={fileComments}
+                    canComment={Boolean(onAddComment)}
                     composingLine={composingLine}
                     onStartComment={(ln) => setComposingLine(composingLine === ln ? null : ln)}
                     onCancelComment={() => setComposingLine(null)}
@@ -477,6 +491,7 @@ function FileDiffCard({
 }
 
 function RenderedPreview({ panes }: { panes: ReviewPreviewPane[] }) {
+  const { tl } = useI18n();
   return (
     <div style={{
       display: 'grid',
@@ -487,7 +502,7 @@ function RenderedPreview({ panes }: { panes: ReviewPreviewPane[] }) {
       {panes.map((pane, index) => (
         <section
           key={pane.key}
-          aria-label={`${pane.label} rendered Markdown`}
+          aria-label={`${tl(pane.label)} rendered Markdown`}
           style={{
             minWidth: 0,
             borderLeft: index > 0 ? `1px solid ${C.line}` : undefined,
@@ -498,12 +513,10 @@ function RenderedPreview({ panes }: { panes: ReviewPreviewPane[] }) {
             padding: '7px 14px',
             borderBottom: `1px solid ${C.line}`,
             color: pane.key === 'before' ? C.red : C.green,
-            fontSize: 11,
-            fontWeight: 700,
-            letterSpacing: '0.04em',
-            textTransform: 'uppercase',
+            fontSize: 12,
+            fontWeight: 600,
           }}>
-            {pane.label}
+            {tl(pane.label)}
           </div>
           <article className="prose" style={{ maxWidth: 'none', padding: '22px 26px 30px' }}>
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{pane.content}</ReactMarkdown>
@@ -532,23 +545,24 @@ export function DiffView({
   onReply?: (body: string, parentId: string) => void;
   onEditSave?: (path: string, content: string) => Promise<void>;
 }) {
+  const { t } = useI18n();
   const [mode, setMode] = useState<'source' | 'rendered'>('source');
   if (!diffs.length) {
-    return <p style={{ color: C.muted, fontSize: 14 }}>No file changes.</p>;
+    return <p style={{ color: C.muted, fontSize: 14 }}>{t('No file changes.')}</p>;
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div
         role="group"
-        aria-label="Review display"
+        aria-label={t('Review display')}
         style={{ alignSelf: 'flex-end', display: 'inline-flex', padding: 3, borderRadius: 8, background: C.rail }}
       >
         <ViewModeButton active={mode === 'source'} onClick={() => setMode('source')}>
-          Source diff
+          {t('Source diff')}
         </ViewModeButton>
         <ViewModeButton active={mode === 'rendered'} onClick={() => setMode('rendered')}>
-          Rendered preview
+          {t('Rendered preview')}
         </ViewModeButton>
       </div>
       {diffs.map((f) => (

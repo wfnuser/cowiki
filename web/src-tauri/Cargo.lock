@@ -713,7 +713,10 @@ name = "cowiki-desktop"
 version = "0.1.0"
 dependencies = [
  "calamine",
+ "cowiki-knowledge",
+ "dirs",
  "docx-rs",
+ "dunce",
  "git2",
  "htmlmd-core",
  "libc",
@@ -738,7 +741,26 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip 8.6.0",
+]
+
+[[package]]
+name = "cowiki-knowledge"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "percent-encoding",
+ "pulldown-cmark",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "time",
+ "walkdir",
 ]
 
 [[package]]

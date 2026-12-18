@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Check, X } from 'lucide-react';
 import { C, fonts, shadows } from '@/lib/design';
 import {
@@ -37,6 +37,10 @@ export interface PageEditorHandle {
   applyExternalFile: (fullBody: string) => 'applied' | 'conflict';
   /** Handle an Agent deleting or renaming the open file without losing human text. */
   applyExternalDeletion: () => 'applied' | 'conflict';
+  /** Flush any pending or in-flight save; returns true when the document is saved. */
+  flush: () => Promise<boolean>;
+  /** How far the page is scrolled, so the reader can open at the same place. */
+  scrollTop: () => number;
 }
 
 type ExternalConflict =
@@ -52,7 +56,14 @@ export const PageEditor = forwardRef<PageEditorHandle, {
   /** Exit edit mode (pending changes are flushed first). */
   onDone: () => void;
   onWikilink?: (target: string) => void;
+  loadImage?: (src: string) => Promise<string>;
   getPageSlugs?: () => string[];
+  /** Caret position in the body (without CoWiki frontmatter) when editing starts. */
+  initialCursor?: number;
+  /** How far below the top of the visible page the caret's character sits when editing starts. */
+  initialCursorTop?: number;
+  /** Shown above the text, as in the reader (the byline), so nothing moves. */
+  header?: ReactNode;
 }>(function PageEditor({
   initialBody,
   onSave,
@@ -60,8 +71,13 @@ export const PageEditor = forwardRef<PageEditorHandle, {
   onExternalDeleted,
   onDone,
   onWikilink,
+  loadImage,
   getPageSlugs,
+  initialCursor,
+  initialCursorTop,
+  header,
 }, ref) {
+  const scroller = useRef<HTMLDivElement>(null);
   const [feedback, setFeedback] = useState<SaveFeedback>(null);
   const [externalConflict, setExternalConflict] = useState<ExternalConflict | null>(null);
   const initialPage = useRef(splitSystemFrontmatter(initialBody));
@@ -70,35 +86,47 @@ export const PageEditor = forwardRef<PageEditorHandle, {
   const savedBody = useRef(initialPage.current.body);
   const document = useRef(new VersionedDocument(initialPage.current.body));
   const liveEditor = useRef<LivePreviewEditorHandle>(null);
-  const saving = useRef(false);
+  const inFlight = useRef<Promise<boolean> | null>(null);
   const timer = useRef<number | null>(null);
   const feedbackTimer = useRef<number | null>(null);
   const manualSaveRequested = useRef(false);
 
-  const flush = useCallback(async (showConfirmation = false) => {
+  const flush = useCallback(async (showConfirmation = false): Promise<boolean> => {
     if (showConfirmation) manualSaveRequested.current = true;
     if (timer.current !== null) { window.clearTimeout(timer.current); timer.current = null; }
-    if (saving.current) return;
-    saving.current = true;
-    try {
-      while (latestBody.current !== savedBody.current) {
-        const body = latestBody.current;
-        await onSave(restoreSystemFrontmatter(initialPage.current.systemFrontmatter, body));
-        savedBody.current = body;
-      }
-      if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
-      if (manualSaveRequested.current) {
-        setFeedback({ type: 'saved', text: 'Saved locally' });
-        feedbackTimer.current = window.setTimeout(() => setFeedback(null), 1600);
-      } else {
-        setFeedback(null);
-      }
-    } catch (e) {
-      setFeedback({ type: 'error', text: e instanceof Error ? e.message : 'Failed to save' });
-    } finally {
-      manualSaveRequested.current = false;
-      saving.current = false;
+    while (inFlight.current) {
+      const ok = await inFlight.current;
+      if (!ok) return false;
+      if (latestBody.current === savedBody.current && !manualSaveRequested.current) return true;
     }
+    if (latestBody.current === savedBody.current && !manualSaveRequested.current) return true;
+    const run = async (): Promise<boolean> => {
+      try {
+        while (latestBody.current !== savedBody.current) {
+          const body = latestBody.current;
+          await onSave(restoreSystemFrontmatter(initialPage.current.systemFrontmatter, body));
+          savedBody.current = body;
+        }
+        if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
+        if (manualSaveRequested.current) {
+          setFeedback({ type: 'saved', text: 'Saved locally' });
+          feedbackTimer.current = window.setTimeout(() => setFeedback(null), 1600);
+        } else {
+          setFeedback(null);
+        }
+        return true;
+      } catch (e) {
+        setFeedback({ type: 'error', text: e instanceof Error ? e.message : 'Failed to save' });
+        return false;
+      } finally {
+        manualSaveRequested.current = false;
+      }
+    };
+    const work = run().finally(() => {
+      if (inFlight.current === work) inFlight.current = null;
+    });
+    inFlight.current = work;
+    return work;
   }, [onSave]);
 
   const scheduleSave = useCallback((doc: string) => {
@@ -162,11 +190,12 @@ export const PageEditor = forwardRef<PageEditorHandle, {
       onExternalDeleted?.();
       return 'applied';
     },
-  }), [onExternalDeleted]);
+    flush: () => flush(),
+    scrollTop: () => scroller.current?.scrollTop ?? 0,
+  }), [flush, onExternalDeleted]);
 
   const handleDone = useCallback(async () => {
-    await flush();
-    if (latestBody.current !== savedBody.current) return; // save failed — stay
+    if (!(await flush())) return; // save failed — stay
     onDone();
   }, [flush, onDone]);
 
@@ -215,15 +244,6 @@ export const PageEditor = forwardRef<PageEditorHandle, {
     }
   }, [externalConflict, onSave]);
 
-  // Esc exits (unless CodeMirror already consumed it, e.g. closing autocomplete).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) void handleDone();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [handleDone]);
-
   // Warn before closing the tab with unsaved edits.
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -241,14 +261,38 @@ export const PageEditor = forwardRef<PageEditorHandle, {
 
   return (
     <div style={{ position: 'absolute', inset: 0 }}>
-      <LivePreviewEditor
-        ref={liveEditor}
-        initialDoc={initialPage.current.body}
-        onDocChanged={handleDocChanged}
-        onRequestSave={() => { void flush(true); }}
-        onWikilink={handleWikilink}
-        getPageSlugs={getPageSlugs}
-      />
+      {/* The reader's layout (PageReader): one scrolling column, byline first. */}
+      <div
+        ref={scroller}
+        style={{ position: 'absolute', inset: 0, overflow: 'auto', cursor: 'text' }}
+        onMouseDown={(event) => {
+          // A click below the last line writes at the end, as in a text field.
+          const target = event.target as HTMLElement;
+          if (target.closest('.cm-editor, button, a, input')) return;
+          const editor = scroller.current?.querySelector('.cm-editor')?.getBoundingClientRect();
+          if (!editor || event.clientY < editor.bottom) return;
+          event.preventDefault();
+          liveEditor.current?.focusEnd();
+        }}
+      >
+        <div className="page-column">
+          {header}
+          <LivePreviewEditor
+            ref={liveEditor}
+            className="doc-editor"
+            style={{ height: 'auto' }}
+            initialDoc={initialPage.current.body}
+            onDocChanged={handleDocChanged}
+            onRequestSave={() => { void flush(true); }}
+            onWikilink={handleWikilink}
+            loadImage={loadImage}
+            getPageSlugs={getPageSlugs}
+            initialCursor={initialCursor}
+            initialCursorTop={initialCursorTop}
+            onEscape={() => { void handleDone(); }}
+          />
+        </div>
+      </div>
 
       {feedback && <div style={{
         position: 'absolute', top: 12, right: 18, zIndex: 10,
@@ -270,7 +314,7 @@ export const PageEditor = forwardRef<PageEditorHandle, {
 
       {externalConflict && <div style={{
         position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 12,
-        display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderRadius: 9,
+        display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderRadius: 8,
         background: C.panel, border: `1px solid ${C.redSoft}`, boxShadow: shadows.overlay,
         font: `500 12px ${fonts.sans}`, color: C.ink2,
       }}>

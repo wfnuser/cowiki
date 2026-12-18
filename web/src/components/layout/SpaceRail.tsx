@@ -6,6 +6,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { C, colorForSpaceId } from '@/lib/design';
+import { useI18n } from '@/lib/I18nContext';
 
 export interface SpaceRailItem {
   id: string;
@@ -59,9 +60,15 @@ export function SpaceRail<T extends SpaceRailItem>({
   titlebarInset = true,
   createLabel = 'Add a Space',
 }: SpaceRailProps<T>) {
+  // macOS 26 draws 14pt traffic lights at x 9–69. The desktop rail (its 1px
+  // border included) leaves 9px on both sides and centres them over the logo.
+  const { t, tl } = useI18n();
+  const width = titlebarInset ? 79 : 68;
+  const resolvedCreateLabel = tl(createLabel);
+  const resolvedDiscoverLabel = tl(discoverLabel);
   return (
     <aside style={{
-      width: 68, minWidth: 68, height: '100vh',
+      width, minWidth: width, height: '100vh',
       background: C.rail, borderRight: `1px solid ${C.line}`,
       display: 'flex', flexDirection: 'column', alignItems: 'center',
       // macOS traffic lights live in the overlay titlebar. Reserve their row
@@ -71,10 +78,10 @@ export function SpaceRail<T extends SpaceRailItem>({
     }}>
       {/* Logo — matches panel header height (52px) */}
       <div style={{
-        width: 68, height: 46, display: 'flex', alignItems: 'center', justifyContent: 'center',
+        width, height: 46, display: 'flex', alignItems: 'center', justifyContent: 'center',
         cursor: 'default', flexShrink: 0,
       }}>
-        <img src="/cowiki-logo.svg" alt="CoWiki" width={30} height={30} />
+        <img className="cowiki-logo" src="/cowiki-logo.svg" alt="CoWiki" width={30} height={30} />
       </div>
 
       {/* Separator */}
@@ -90,7 +97,6 @@ export function SpaceRail<T extends SpaceRailItem>({
           workspace={ws}
           active={activeWorkspaceId === ws.id}
           onClick={() => onSelectWorkspace(ws)}
-          color={color}
           style={{
             background: color,
             color: C.onAccent,
@@ -104,11 +110,12 @@ export function SpaceRail<T extends SpaceRailItem>({
         <TooltipTrigger asChild>
           <button
             onClick={onCreateWorkspace}
+            aria-label={resolvedCreateLabel}
             style={{
-              width: 42, height: 42, borderRadius: 13, border: `1.5px dashed ${C.faint}`,
+              width: 40, height: 40, borderRadius: 12, border: `1px dashed ${C.faint}`,
               background: 'transparent', cursor: 'pointer',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              marginTop: 2, color: C.faint, transition: 'all 0.15s',
+              marginTop: 2, color: C.faint, transition: 'border-color 0.15s, color 0.15s',
             }}
             onMouseEnter={(e) => { e.currentTarget.style.borderColor = C.muted; e.currentTarget.style.color = C.muted; }}
             onMouseLeave={(e) => { e.currentTarget.style.borderColor = C.faint; e.currentTarget.style.color = C.faint; }}
@@ -116,7 +123,7 @@ export function SpaceRail<T extends SpaceRailItem>({
             <Plus size={16} />
           </button>
         </TooltipTrigger>
-        <TooltipContent side="right">{createLabel}</TooltipContent>
+        <TooltipContent side="right">{resolvedCreateLabel}</TooltipContent>
       </Tooltip>
 
       {/* Spacer */}
@@ -132,30 +139,21 @@ export function SpaceRail<T extends SpaceRailItem>({
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
               <button
+                aria-label={showCloudActions ? `${t('Account')}: ${userName}` : t('Sign up or sign in')}
+                className="transition-[background-color,border-color] hover:border-border-hover hover:bg-bg-hover"
                 style={{
                   width: 34, height: 34, borderRadius: 10,
-                  background: showCloudActions ? C.sidebar : C.accentSoft,
-                  border: showCloudActions ? `1px solid ${C.line}` : `1px solid color-mix(in srgb, ${C.accent} 25%, transparent)`,
+                  background: C.sidebar,
+                  border: `1px solid ${C.line}`,
                   cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  fontSize: 13, fontWeight: 600, color: showCloudActions ? C.ink2 : C.accent,
-                  transition: 'background 0.15s, border-color 0.15s',
-                }}
-                onMouseEnter={(e) => {
-                  if (showCloudActions) return;
-                  e.currentTarget.style.background = C.accentSoftHover;
-                  e.currentTarget.style.borderColor = `color-mix(in srgb, ${C.accent} 40%, transparent)`;
-                }}
-                onMouseLeave={(e) => {
-                  if (showCloudActions) return;
-                  e.currentTarget.style.background = C.accentSoft;
-                  e.currentTarget.style.borderColor = `color-mix(in srgb, ${C.accent} 25%, transparent)`;
+                  fontSize: 13, fontWeight: 600, color: showCloudActions ? C.ink2 : C.muted,
                 }}
               >
                 {showCloudActions ? (userName?.[0]?.toUpperCase() || 'U') : <Cloud size={17} />}
               </button>
             </DropdownMenuTrigger>
           </TooltipTrigger>
-          {!showCloudActions && <TooltipContent side="right">Sign up / Sign in</TooltipContent>}
+          {!showCloudActions && <TooltipContent side="right">{t('Sign up / Sign in')}</TooltipContent>}
         </Tooltip>
         <DropdownMenuContent side="right" align="end" sideOffset={10} className="w-[210px] rounded-xl p-1.5">
           {showCloudActions ? (
@@ -170,7 +168,7 @@ export function SpaceRail<T extends SpaceRailItem>({
                   aria-hidden
                   style={{ width: 8, height: 8, borderRadius: '50%', background: C.amber, boxShadow: `0 0 0 3px ${C.amberSoft}` }}
                 />
-                Not signed in
+                {t('Not signed in')}
               </div>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -179,7 +177,7 @@ export function SpaceRail<T extends SpaceRailItem>({
                 style={{ color: C.accent }}
               >
                 <Cloud size={16} />
-                Sign in
+                {t('Sign in')}
               </DropdownMenuItem>
             </>
           )}
@@ -188,19 +186,19 @@ export function SpaceRail<T extends SpaceRailItem>({
               a connected Cloud account. */}
           {showSettings && (
             <DropdownMenuItem onClick={onSettings}>
-              <Settings size={14} className="mr-2" /> Settings
+              <Settings size={14} className="mr-2" /> {t('Settings')}
             </DropdownMenuItem>
           )}
           {showCloudActions && (
             <>
               {showDiscover && (
                 <DropdownMenuItem onClick={onDiscover}>
-                  <Compass size={14} className="mr-2" /> {discoverLabel}
+                  <Compass size={14} className="mr-2" /> {resolvedDiscoverLabel}
                 </DropdownMenuItem>
               )}
               {(showSettings || showDiscover) && <DropdownMenuSeparator />}
               <DropdownMenuItem onClick={onLogout}>
-                <LogOut size={14} className="mr-2" /> Sign out
+                <LogOut size={14} className="mr-2" /> {t('Sign out')}
               </DropdownMenuItem>
             </>
           )}
@@ -216,14 +214,12 @@ function SpaceTile({
   onClick,
   style,
   icon,
-  color,
 }: {
   workspace: SpaceRailItem;
   active: boolean;
   onClick: () => void;
   style: React.CSSProperties;
   icon?: React.ReactNode;
-  color: string;
 }) {
   return (
     <Tooltip>
@@ -233,16 +229,16 @@ function SpaceTile({
           {active && (
             <div style={{
               position: 'absolute', left: -11, top: '50%', transform: 'translateY(-50%)',
-              width: 3.5, height: 20, borderRadius: 3, background: color,
+              width: 3, height: 20, borderRadius: 4, background: C.ink2,
             }} />
           )}
           <button
             onClick={onClick}
             style={{
-              width: 42, height: 42, borderRadius: 13, border: 'none', cursor: 'pointer',
+              width: 40, height: 40, borderRadius: 12, border: 'none', cursor: 'pointer',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: 15, fontWeight: 700, transition: 'all 0.15s',
-              boxShadow: active ? `0 0 0 2px ${C.rail}, 0 0 0 4px ${color}` : 'none',
+              fontSize: 14, fontWeight: 650, transition: 'opacity 0.15s',
+              opacity: active ? 1 : 0.7,
               ...style,
             }}
           >
@@ -258,6 +254,7 @@ function SpaceTile({
 // ── Notification Bell ──
 
 function NotificationBell({ unread, onOpen }: { unread: number; onOpen: () => void }) {
+  const { t } = useI18n();
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -275,7 +272,7 @@ function NotificationBell({ unread, onOpen }: { unread: number; onOpen: () => vo
             <span style={{
               position: 'absolute', top: -2, right: -2,
               minWidth: 16, height: 16, borderRadius: 8,
-              background: C.accent, color: C.onAccent, fontSize: 10,
+              background: C.accent, color: C.onAccent, fontSize: 11,
               fontWeight: 600, display: 'flex', alignItems: 'center',
               justifyContent: 'center', padding: '0 4px',
             }}>
@@ -284,7 +281,7 @@ function NotificationBell({ unread, onOpen }: { unread: number; onOpen: () => vo
           )}
         </button>
       </TooltipTrigger>
-      <TooltipContent side="right">Notifications</TooltipContent>
+      <TooltipContent side="right">{t('Notifications')}</TooltipContent>
     </Tooltip>
   );
 }

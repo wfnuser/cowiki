@@ -5,8 +5,11 @@ import test from 'node:test';
 import type { CloudSyncResult } from '../src/local-api.ts';
 import {
   cloudDialogModel,
+  cloudErrorBanner,
+  cloudErrorMessage,
   cloudPullRequestUrl,
 } from '../src/components/cloud/cloud-space-model.ts';
+import { translate } from '../src/lib/i18n.ts';
 
 const dialog = readFileSync(new URL('../src/components/cloud/CloudSpaceDialog.tsx', import.meta.url), 'utf8');
 const mainLayout = readFileSync(new URL('../src/pages/MainLayout.tsx', import.meta.url), 'utf8');
@@ -75,6 +78,22 @@ test('Open in browser delegates to the desktop external URL boundary', () => {
   assert.doesNotMatch(dialog, /window\.open/);
 });
 
+test('a failure without a message still shows the localized fallback banner', () => {
+  const zh = (key: Parameters<typeof translate>[1], vars?: Parameters<typeof translate>[2]) => translate('zh-CN', key, vars);
+  // Regression: `new Error('')` used to collapse to null and hide the banner.
+  const error = cloudErrorMessage(new Error(''));
+  assert.equal(error, '');
+  assert.notEqual(error, null);
+  assert.deepEqual(cloudErrorBanner(error, zh), {
+    title: '云端操作失败',
+    description: '云端操作失败。',
+  });
+  assert.equal(cloudErrorBanner(null, zh), null);
+  assert.equal(cloudErrorBanner('network down', zh)?.description, 'network down');
+  assert.match(dialog, /cloudErrorBanner\(error, t\)/);
+  assert.match(dialog, /error === null/);
+});
+
 test('conflicts stop safely without exposing Git recovery jargon', () => {
   const model = cloudDialogModel(result('conflicted', { conflicts: ['wiki/intro.md'] }), false);
   assert.equal(model.kind, 'attention');
@@ -85,6 +104,7 @@ test('conflicts stop safely without exposing Git recovery jargon', () => {
 
 test('desktop shell exposes one Space-scoped Cloud entry', () => {
   assert.match(mainLayout, /CloudSpaceDialog/);
-  assert.match(mainLayout, /WorkspaceContextBadge/);
+  assert.match(mainLayout, /SpaceStatusMenu/);
+  assert.match(mainLayout, /setCloudDialogOpen\(true\)/);
   assert.doesNotMatch(dialog, /API key|api key/i);
 });

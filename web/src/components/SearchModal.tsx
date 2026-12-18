@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isComposingKey } from '@/lib/ime';
 import { FileText, Search, Sparkles, CornerDownLeft, X } from 'lucide-react';
 import { searchWorkspace, type SearchResponse } from '../api';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { C, fonts } from '@/lib/design';
+import { C } from '@/lib/design';
+import { useI18n } from '@/lib/I18nContext';
 import { isDesktopClient } from '@/runtime';
 import { conceptIdFromPath, conceptPath, isSearchableConceptPath } from '@/lib/okf-pages';
 
@@ -24,7 +26,7 @@ function Highlight({ text, q }: { text: string; q: string }) {
     parts.push(
       <mark
         key={k++}
-        style={{ background: C.accentSoft, color: C.accent, borderRadius: 3, padding: '0 1px' }}
+        style={{ background: 'transparent', color: C.ink, fontWeight: 600 }}
       >
         {text.slice(at, at + needle.length)}
       </mark>
@@ -36,7 +38,7 @@ function Highlight({ text, q }: { text: string; q: string }) {
 
 type Row =
   | { kind: 'keyword'; slug: string; path?: string; title: string; snippet: string; titleMatch: boolean }
-  | { kind: 'semantic'; slug: string; title: string; summary: string; source: string };
+  | { kind: 'semantic'; slug: string; path?: string; title: string; summary: string; source: string };
 
 /**
  * Feishu-style search palette: centered modal over a dimmed canvas.
@@ -56,6 +58,7 @@ export function SearchModal({
   onClose: () => void;
   onSelectPage: (slug: string, path?: string) => void;
 }) {
+  const { t } = useI18n();
   const [q, setQ] = useState('');
   const [kw, setKw] = useState<SearchResponse['keyword'] | null>(null);
   const [sem, setSem] = useState<SearchResponse['semantic'] | null>(null);
@@ -96,14 +99,24 @@ export function SearchModal({
     setKwLoading(true);
     kwTimer.current = setTimeout(() => {
       searchWorkspace(workspaceSlug, q.trim(), 'keyword')
-        .then((r) => { setKw(r.keyword); setSel(0); })
-        .catch(() => setKw([]))
+        .then((r) => {
+          setKw(r.keyword);
+          if (isDesktopClient()) {
+            setSem(r.semantic);
+          }
+          setSel(0);
+        })
+        .catch(() => {
+          setKw([]);
+          if (isDesktopClient()) {
+            setSem([]);
+          }
+        })
         .finally(() => setKwLoading(false));
     }, 120);
     if (isDesktopClient()) {
-      // The local index is intentionally lexical in V1. Do not scan the same
-      // repository twice for an empty semantic result.
-      setSem([]);
+      // Desktop local_search returns lexical hits and hybrid vector/graph-related
+      // hits in a single round-trip, avoiding a second repository scan.
       setSemLoading(false);
     } else {
       setSemLoading(true);
@@ -130,9 +143,10 @@ export function SearchModal({
     const seen = new Set(out.map((hit) => hit.slug));
     for (const h of sem ?? []) {
       const slug = conceptIdFromPath(h.slug);
-      if (!seen.has(slug)) {
-        out.push({ kind: 'semantic', slug, title: h.title, summary: h.summary, source: h.source });
-      }
+      const path = conceptPath(slug);
+      if (!isSearchableConceptPath(path) || seen.has(slug)) continue;
+      seen.add(slug);
+      out.push({ kind: 'semantic', slug, path, title: h.title, summary: h.summary, source: h.source });
     }
     return out;
   }, [kw, sem]);
@@ -141,13 +155,13 @@ export function SearchModal({
   const pick = useCallback((row: Row | undefined) => {
     if (!row) return;
     onClose();
-    onSelectPage(row.slug, row.kind === 'keyword' ? row.path : undefined);
+    onSelectPage(row.slug, row.path);
   }, [onClose, onSelectPage]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); setSel((s) => Math.min(s + 1, rows.length - 1)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setSel((s) => Math.max(s - 1, 0)); }
-    else if (e.key === 'Enter') { e.preventDefault(); pick(rows[sel]); }
+    else if (e.key === 'Enter' && !isComposingKey(e)) { e.preventDefault(); pick(rows[sel]); }
   };
 
   // Keep the selected row in view.
@@ -160,7 +174,7 @@ export function SearchModal({
   const sectionLabel = (icon: React.ReactNode, label: string) => (
     <div style={{
       display: 'flex', alignItems: 'center', gap: 6, padding: '10px 18px 4px',
-      fontSize: 11, fontWeight: 600, color: C.faint, textTransform: 'uppercase', letterSpacing: '0.07em',
+      fontSize: 12, fontWeight: 500, color: C.muted,
     }}>
       {icon} {label}
     </div>
@@ -173,10 +187,10 @@ export function SearchModal({
           and open animation so the palette keeps its exact previous layout. */}
       <DialogContent
         showCloseButton={false}
-        aria-label="Search"
+        aria-label={t('Search')}
         className="flex max-h-[60vh] w-[min(620px,92vw)] max-w-[min(620px,92vw)] flex-col gap-0 overflow-hidden p-0 data-[state=closed]:animate-none data-[state=open]:animate-none sm:max-w-[min(620px,92vw)]"
       >
-        <DialogTitle className="sr-only">Search</DialogTitle>
+        <DialogTitle className="sr-only">{t('Search')}</DialogTitle>
         {/* Input row */}
         <div style={{
           display: 'flex', alignItems: 'center', gap: 10, padding: '14px 18px',
@@ -188,16 +202,16 @@ export function SearchModal({
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={onKeyDown}
-            placeholder={`Search in ${workspaceName}…`}
+            placeholder={t('Search in {name}…', { name: workspaceName })}
             style={{
               flex: 1, minWidth: 0, background: 'transparent', border: 'none', outline: 'none',
-              fontSize: 15.5, color: C.ink, fontFamily: 'inherit',
+              fontSize: 16, color: C.ink, fontFamily: 'inherit',
             }}
           />
           {q && (
             <button
               onClick={() => { setQ(''); inputRef.current?.focus(); }}
-              aria-label="Clear search"
+              aria-label={t('Clear search')}
               style={{
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                 width: 22, height: 22, borderRadius: 6, flexShrink: 0,
@@ -214,65 +228,55 @@ export function SearchModal({
         {/* Results — fixed minimum height so the panel never collapses to a sliver */}
         <div ref={listRef} style={{ flex: 1, minHeight: 200, overflowY: 'auto', paddingBottom: 6 }}>
           {!q.trim() ? (
-            <Empty>Search pages by title or content in this space</Empty>
+            <Empty>{t('Search pages by title or content in this space')}</Empty>
           ) : rows.length === 0 && (kwLoading || semLoading) ? (
-            <Empty>Searching…</Empty>
+            <Empty>{t('Searching…')}</Empty>
           ) : rows.length === 0 ? (
-            <Empty>No results for “{q}”</Empty>
+            <Empty>{t('No results for “{query}”', { query: q })}</Empty>
           ) : (
             <>
               {rows.length > 0 && rows[0].kind === 'keyword' &&
-                sectionLabel(<FileText size={11} />, 'Pages')}
+                sectionLabel(<FileText size={11} />, t('Pages'))}
               {rows.map((row, i) => (
                 <div key={`${row.kind}-${row.slug}`}>
-                  {i === semStart && sectionLabel(<Sparkles size={11} />, 'Semantic')}
+                  {i === semStart && sectionLabel(<Sparkles size={11} />, t('Semantic'))}
                   <div
                     data-row={i}
                     onMouseEnter={() => setSel(i)}
                     onMouseDown={(e) => { e.preventDefault(); pick(row); }}
                     style={{
-                      display: 'flex', alignItems: 'flex-start', gap: 12,
-                      margin: '0 8px', padding: '9px 10px', borderRadius: 9, cursor: 'pointer',
-                      background: sel === i ? C.accentSoft : 'transparent',
-                      transition: 'background 0.06s',
+                      display: 'flex', alignItems: 'flex-start', gap: 10,
+                      margin: '0 8px', padding: '8px 10px', borderRadius: 6, cursor: 'pointer',
+                      background: sel === i ? C.rail : 'transparent',
                     }}
                   >
-                    <div style={{
-                      width: 30, height: 30, borderRadius: 8, flexShrink: 0, marginTop: 1,
-                      background: sel === i ? C.accent : C.rail,
-                      color: sel === i ? C.onAccent : C.muted,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    }}>
-                      {row.kind === 'semantic' ? <Sparkles size={14} /> : <FileText size={14} />}
+                    <div style={{ display: 'flex', flexShrink: 0, marginTop: 2, color: sel === i ? C.ink2 : C.muted }}>
+                      {row.kind === 'semantic' ? <Sparkles size={16} /> : <FileText size={16} />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{
-                        fontSize: 14, fontWeight: 550, color: C.ink, lineHeight: 1.35,
+                        fontSize: 14, fontWeight: 500, color: C.ink, lineHeight: 1.45,
                         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                         display: 'flex', alignItems: 'center', gap: 6,
                       }}>
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           <Highlight text={row.title} q={q} />
                         </span>
-                        {row.kind === 'semantic' && row.source === 'draft' && (
-                          <span style={{
-                            fontSize: 10, fontWeight: 600, padding: '1px 6px', borderRadius: 999,
-                            background: C.accentSoft, color: C.accent, flexShrink: 0,
-                            border: `1px solid ${sel === i ? C.accent : 'transparent'}`,
-                          }}>
-                            draft
+                        {row.kind === 'semantic' && (row.source === 'draft' || row.source === 'graph' || row.source === 'vector') && (
+                          <span style={{ fontSize: 12, fontWeight: 400, color: C.faint, flexShrink: 0 }}>
+                            {row.source === 'graph' ? t('linked') : row.source === 'vector' ? t('related') : row.source}
                           </span>
                         )}
                       </div>
                       <div style={{
-                        fontSize: 12.5, color: C.muted, marginTop: 2, lineHeight: 1.4,
+                        fontSize: 13, color: C.muted, marginTop: 2, lineHeight: 1.4,
                         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                       }}>
                         {row.kind === 'keyword'
                           ? (row.titleMatch
-                              ? <span style={{ fontFamily: fonts.mono, fontSize: 11.5, color: C.faint }}>{row.slug}</span>
+                              ? <span style={{ fontSize: 12, color: C.faint }}>{row.path ?? row.slug}</span>
                               : <Highlight text={row.snippet} q={q} />)
-                          : (row.summary || <span style={{ fontFamily: fonts.mono, fontSize: 11.5, color: C.faint }}>{row.slug}</span>)}
+                          : (row.summary || <span style={{ fontSize: 12, color: C.faint }}>{row.slug}</span>)}
                       </div>
                     </div>
                     {sel === i && (
@@ -283,8 +287,8 @@ export function SearchModal({
               ))}
               {semLoading && semStart === -1 && (
                 <>
-                  {sectionLabel(<Sparkles size={11} />, 'Semantic')}
-                  <div style={{ padding: '4px 18px 8px', fontSize: 12.5, color: C.faint }}>Searching…</div>
+                  {sectionLabel(<Sparkles size={11} />, t('Semantic'))}
+                  <div style={{ padding: '4px 18px 8px', fontSize: 13, color: C.faint }}>{t('Searching…')}</div>
                 </>
               )}
             </>
@@ -295,12 +299,11 @@ export function SearchModal({
         <div style={{
           display: 'flex', alignItems: 'center', gap: 14, padding: '8px 18px',
           borderTop: `1px solid ${C.lineSoft}`, background: C.bg,
-          fontSize: 11.5, color: C.faint,
+          fontSize: 12, color: C.faint,
         }}>
-          <span><Kbd>↑</Kbd><Kbd>↓</Kbd> select</span>
-          <span><Kbd>↵</Kbd> open</span>
-          <span><Kbd>esc</Kbd> close</span>
-          <span style={{ marginLeft: 'auto' }}>Searches your view: drafts + published</span>
+          <span><Kbd>↑</Kbd><Kbd>↓</Kbd> {t('select')}</span>
+          <span><Kbd>↵</Kbd> {t('open')}</span>
+          <span><Kbd>esc</Kbd> {t('close')}</span>
         </div>
       </DialogContent>
     </Dialog>
@@ -312,7 +315,7 @@ function Empty({ children }: { children: React.ReactNode }) {
   return (
     <div style={{
       height: '100%', minHeight: 200, display: 'flex', alignItems: 'center', justifyContent: 'center',
-      color: C.faint, fontSize: 13.5, padding: '0 18px', textAlign: 'center',
+      color: C.faint, fontSize: 13, padding: '0 18px', textAlign: 'center',
     }}>
       {children}
     </div>
@@ -325,7 +328,7 @@ function Kbd({ children }: { children: React.ReactNode }) {
       display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
       minWidth: 16, height: 16, padding: '0 4px', marginRight: 3,
       background: C.panel, border: `1px solid ${C.line}`, borderBottomWidth: 2,
-      borderRadius: 4, fontSize: 10.5, fontFamily: 'inherit', color: C.muted,
+      borderRadius: 4, fontSize: 11, fontFamily: 'inherit', color: C.muted,
     }}>
       {children}
     </kbd>

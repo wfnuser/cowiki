@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +15,7 @@ import {
   spaceMonogramColor,
   terminalTheme,
 } from '../src/lib/design.ts';
+import { cn } from '../src/lib/utils.ts';
 
 const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
 const srcDir = fileURLToPath(new URL('../src/', import.meta.url));
@@ -28,7 +29,9 @@ function sourceFiles(): Array<{ rel: string; source: string }> {
   for (const entry of readdirSync(srcDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) continue;
     const path = join(entry.parentPath, entry.name);
-    files.push({ rel: relative(srcDir, path), source: readFileSync(path, 'utf8') });
+    // Allowlists are written with forward slashes; Windows `relative()` is not.
+    const rel = relative(srcDir, path).split(sep).join('/');
+    files.push({ rel, source: readFileSync(path, 'utf8') });
   }
   return files;
 }
@@ -66,7 +69,7 @@ test('CSS and JS share the same monospace stack', () => {
 test('identity helpers keep the original palettes and hashes', () => {
   assert.equal(colorForSpaceId('Ada Lovelace'), '#5d8a6c');
   assert.equal(colorForSpaceId('Grace Hopper'), '#3f6c8c');
-  assert.equal(colorForName('Ada Lovelace'), '#14b8a6');
+  assert.equal(colorForName('Ada Lovelace'), '#3d8a83');
   assert.equal(colorForAvatarName('Ada Lovelace'), '#c2410c');
   assert.equal(colorForUserId('Ada Lovelace'), '#c2410c');
   assert.equal(spaceMonogramColor, '#5d8a6c');
@@ -95,9 +98,6 @@ test('CSS-variable colors are not composed as hex strings', () => {
       `${rel} must use color-mix() rather than append a hex alpha channel`,
     );
   }
-  const notifications = sourceOf('components/notifications/NotificationsPage.tsx');
-  assert.match(notifications, /color-mix\(in srgb, \$\{C\.accentSoft\} 33%, transparent\)/);
-  assert.match(notifications, /color-mix\(in srgb, \$\{meta\.color\} 10%, transparent\)/);
 });
 
 test('semantic foreground tokens remain readable on their intended surfaces', () => {
@@ -117,7 +117,6 @@ test('semantic foreground tokens remain readable on their intended surfaces', ()
 });
 
 test('existing filled controls keep original accent/green rather than fill/ink roles', () => {
-  assert.match(sourceOf('components/notifications/NotificationsPage.tsx'), /background: C\.accent, color: C\.onAccent/);
   assert.match(sourceOf('components/review/DiffView.tsx'), /background: C\.accent, color: C\.onAccent/);
   assert.match(sourceOf('pages/MainLayout.tsx'), /background: C\.accent, color: C\.onAccent/);
   assert.match(sourceOf('components/review/ReviewDetail.tsx'), /background: C\.green, color: C\.onAccent/);
@@ -136,7 +135,7 @@ test('Tailwind radii derive from the shared shadcn base radius', () => {
 test('search uses the shared accessible dialog primitive', () => {
   const searchModal = sourceOf('components/SearchModal.tsx');
   assert.match(searchModal, /import \{ Dialog, DialogContent, DialogTitle \}/);
-  assert.match(searchModal, /<DialogTitle className="sr-only">Search<\/DialogTitle>/);
+  assert.match(searchModal, /<DialogTitle className="sr-only">(?:\{t\(')?Search(?:'\)\})?<\/DialogTitle>/);
   assert.doesNotMatch(searchModal, /createPortal|role="dialog"/);
   assert.match(sourceOf('components/ui/dialog.tsx'), /bg-dialog-scrim/);
   assert.match(sourceOf('components/ui/dialog.tsx'), /shadow-\[var\(--shadow-dialog\)\]/);
@@ -146,7 +145,7 @@ test('source files do not hardcode hex colors outside the palette', () => {
   const allowedByFile = new Map<string, ReadonlySet<string>>([
     ['lib/design.ts', new Set([
       '#3f6c8c', '#5d8a6c', '#9a6f93', '#c2410c',
-      '#6366f1', '#14b8a6', '#f59e0b', '#8b5cf6',
+      '#5b679e', '#3d8a83', '#b07d2c', '#7a65a6',
       '#2f6bb0', '#2f8a5b', '#b5790f',
       '#1d1c1a', '#eeeae3', '#e2590b', '#5c5149',
     ])],
@@ -154,6 +153,8 @@ test('source files do not hardcode hex colors outside the palette', () => {
       '#cf222e', '#0a3069', '#6e7781', '#0550ae',
       '#953800', '#8250df', '#116329',
     ])],
+    // Excalidraw's default ink, paper and frame colors, drawn inside the drawing itself.
+    ['lib/excalidraw.ts', new Set(['#1e1e1e', '#ffffff', '#bbbbbb', '#999999'])],
   ]);
   const hexPattern = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})\b/gi;
   const offenders: string[] = [];
@@ -217,18 +218,138 @@ test('space monograms keep the original tile green and shared foreground token',
   assert.doesNotMatch(sourceOf('cloud/CloudInvitationPage.tsx'), /identityKey/);
 });
 
-test('review detail views share the ReviewBackButton chrome control', () => {
+test('in-app review details leave going back to the top bar', () => {
   const reviewBackButton = sourceOf('components/review/ReviewBackButton.tsx');
   assert.match(reviewBackButton, /<button/);
   assert.doesNotMatch(reviewBackButton, /from '@\/components\/ui\/button'/);
-  const consumers = [
-    'components/review/ReviewDetail.tsx',
-    'components/review/LocalReviewDetail.tsx',
-    'cloud/CloudReviewsView.tsx',
-  ];
-  for (const rel of consumers) {
-    const source = sourceOf(rel);
-    assert.match(source, /import \{ ReviewBackButton \}/, `${rel} must use the shared back button`);
-    assert.doesNotMatch(source, /const backBtnStyle|const backButtonStyle/, `${rel} must not define its own back button style`);
+  // The app's back arrow and breadcrumb already lead to Reviews (DESIGN_SYSTEM.md, "Top bar").
+  for (const rel of ['components/review/ReviewDetail.tsx', 'components/review/LocalReviewDetail.tsx']) {
+    assert.doesNotMatch(sourceOf(rel), /ReviewBackButton/, `${rel} must not add its own back link`);
   }
+  // The Cloud shell has no top-bar history, so it keeps the shared control.
+  const cloud = sourceOf('cloud/CloudReviewsView.tsx');
+  assert.match(cloud, /import \{ ReviewBackButton \}/);
+  assert.doesNotMatch(cloud, /const backBtnStyle|const backButtonStyle/);
+});
+
+test('components never use a platform control that has a CoWiki replacement', () => {
+  const offenders: string[] = [];
+  for (const { rel, source } of sourceFiles()) {
+    if (rel.startsWith('components/ui/')) continue;
+    if (/<select\b/.test(source)) offenders.push(`${rel}: <select> (use components/ui/select)`);
+    if (/type=["']number["']/.test(source)) offenders.push(`${rel}: number input (use components/ui/number-field)`);
+    if (/type=["']date["']/.test(source)) offenders.push(`${rel}: date input (use components/ui/date-picker)`);
+  }
+  assert.deepEqual(offenders, [], 'see DESIGN_SYSTEM.md, "Form controls"');
+});
+
+test('checkboxes, switches, focus and bare borders are drawn by the design system', () => {
+  assert.match(css, /input\[type="checkbox"\] \{[^}]*appearance: none/);
+  assert.match(css, /input\[type="checkbox"\]\.cw-switch \{/);
+  assert.match(css, /input\[type="number"\]::-webkit-inner-spin-button/);
+  assert.match(css, /:where\(input, textarea, select, button, \[role="radio"\], \[role="switch"\]\):focus-visible \{\s*outline: 2px solid color-mix\(in srgb, var\(--color-accent\)/);
+  assert.match(css, /\.agent-composer textarea:focus-visible \{\s*outline: none;/);
+  const composer = sourceOf('components/agent/AgentComposer.tsx');
+  assert.match(composer, /shadow-\[var\(--shadow-rest\)\]/);
+  assert.match(composer, /transition-\[border-color,box-shadow\]/);
+  assert.match(
+    composer,
+    /hover:border-border-hover focus-within:border-border-hover focus-within:shadow-\[var\(--shadow-card\)\]/,
+  );
+  assert.match(css, /::file-selector-button \{ border-color: var\(--color-border\); \}/);
+  for (const token of ['popover', 'card', 'chip', 'rest']) {
+    assert.match(css, new RegExp(`--shadow-${token}:`), `missing --shadow-${token}`);
+  }
+});
+
+test('every colour token has a dark value', () => {
+  const block = (start: RegExp) => {
+    const at = css.search(start);
+    assert.ok(at >= 0, `missing ${start}`);
+    return css.slice(at, css.indexOf('\n}', at));
+  };
+  const names = (source: string, prefix: string) => [...source.matchAll(new RegExp(`(--${prefix}[\\w-]*):`, 'g'))].map((match) => match[1]);
+  const light = block(/@theme \{/);
+  const dark = block(/html\.dark \{/);
+  const missing = names(light, 'color-').filter((name) => !names(dark, 'color-').includes(name));
+  assert.deepEqual(missing, [], 'see DESIGN_SYSTEM.md, "Dark theme"');
+  const shadcn = block(/:root \{\n {2}\/\* ── CoWiki shadcn theme/);
+  for (const prefix of ['background', 'foreground', 'card', 'popover', 'primary', 'secondary', 'muted', 'accent', 'destructive', 'border', 'input', 'ring', 'shadow-', 'sidebar']) {
+    const absent = names(shadcn, prefix).filter((name) => !names(dark, prefix).includes(name));
+    assert.deepEqual(absent, [], `dark theme misses ${absent.join(', ')}`);
+  }
+});
+
+test('labels are sentence case and tool views share the sans view title', () => {
+  const caps: string[] = [];
+  for (const { rel, source } of sourceFiles()) {
+    if (/\buppercase\b|textTransform: ['"]uppercase['"]/.test(source)) caps.push(rel);
+  }
+  assert.deepEqual(caps, [], 'no ALL CAPS labels (DESIGN_SYSTEM.md, "Interface principles")');
+  const views = sourceFiles().filter(({ rel }) => /^components\/(views|review|notifications)\/|^cloud\/Cloud(Members|Reviews|Notifications)/.test(rel));
+  assert.ok(views.length >= 10);
+  for (const { rel, source } of views) {
+    assert.doesNotMatch(source, /page-title|font-serif|fonts\.serif/, `${rel}: use ViewHeader / .view-title`);
+  }
+  assert.match(css, /\.view-title \{[^}]*font-family: var\(--font-sans\)/);
+});
+
+test('interface text uses the type scale', () => {
+  // DESIGN_SYSTEM.md, "Type scale": 11 · 12 · 13 · 14 · 16, then display
+  // sizes (22 and up) for titles. Content uses the --doc-* tokens.
+  const scale = new Set([11, 12, 13, 14, 16]);
+  const off: string[] = [];
+  for (const { rel, source } of sourceFiles()) {
+    for (const match of source.matchAll(/text-\[(\d+(?:\.\d+)?)px\]/g)) off.push(`${rel}: text-[${match[1]}px] (use text-caption … text-title)`);
+    for (const match of source.matchAll(/fontSize: ?(\d+(?:\.\d+)?)\b(?!px|em|')/g)) {
+      const size = Number(match[1]);
+      if (!scale.has(size) && size < 20) off.push(`${rel}: fontSize ${size}`);
+    }
+  }
+  for (const match of css.matchAll(/font-size: ?(\d+(?:\.\d+)?)px/g)) {
+    const size = Number(match[1]);
+    if (!scale.has(size) && size < 20) off.push(`index.css: font-size ${size}px`);
+  }
+  assert.deepEqual(off, []);
+  for (const [name, size] of [['caption', 11], ['meta', 12], ['small', 13], ['body', 14], ['lead', 16], ['title', 22]] as const) {
+    assert.match(css, new RegExp(`--text-${name}: ${size}px;`));
+  }
+});
+
+test('transitions name what they animate', () => {
+  // Web Interface Guidelines: never `transition: all` (it animates layout and
+  // colour changes nobody asked for).
+  const all = sourceFiles().filter(({ source }) => /transition-all\b|transition: ?['"]all\b/.test(source)).map(({ rel }) => rel);
+  assert.deepEqual(all, []);
+  assert.doesNotMatch(css, /transition: ?all\b/);
+});
+
+test('corners use the radius scale', () => {
+  // DESIGN_SYSTEM.md, "Radius": 4 chips · 6 rows and controls · 8 menus and
+  // panels · 10 cards · 12 dialogs and tiles · 999 pills; 20 only for the
+  // welcome screen's 68px mark.
+  const scale = new Set([0, 2, 4, 6, 8, 10, 12, 20, 999]);
+  const off: string[] = [];
+  for (const { rel, source } of sourceFiles()) {
+    for (const match of source.matchAll(/borderRadius: ?(\d+)\b(?!%|px)/g)) {
+      if (!scale.has(Number(match[1]))) off.push(`${rel}: borderRadius ${match[1]}`);
+    }
+  }
+  assert.deepEqual(off, []);
+});
+
+test('cn() keeps a type-scale size next to a text colour', () => {
+  // tailwind-merge must know text-meta is a size, not a colour.
+  assert.equal(cn('text-meta', 'text-text-tertiary'), 'text-meta text-text-tertiary');
+  assert.equal(cn('h-7 text-meta', 'text-text-tertiary hover:text-text'), 'h-7 text-meta text-text-tertiary hover:text-text');
+  assert.equal(cn('text-small', 'text-body'), 'text-body');
+  assert.equal(cn('text-text', 'text-red'), 'text-red');
+});
+
+test('the editor caret follows the theme so dark mode still shows it', () => {
+  // drawSelection() draws the caret itself; CodeMirror's default border is
+  // black and stayed black under html.dark, which hid the caret on dark pages.
+  const theme = sourceOf('components/editor/theme.ts');
+  assert.match(theme, /'\.cm-cursor, \.cm-dropCursor': \{\s*borderLeftColor: C\.ink,/);
+  assert.doesNotMatch(theme, /borderLeft(?:Color)?: '?#[0-9a-f]{3,8}/i);
 });

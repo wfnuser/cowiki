@@ -7,6 +7,8 @@ node_modules/
 data/
 **/data/
 web/dist/
+web/installer/
+web/src-tauri/gen/schemas/linux-schema.json
 cowiki.conf
 
 .vscode

@@ -34,6 +34,11 @@ remain in force. Re-importing identical bytes with the same extracted text prese
 Source and its human/Agent annotations. Improved extraction creates a separate,
 deterministic Source; old Sources are not silently overwritten or rewritten to add metadata.
 
+Earlier file imports only recorded the original hash. CoWiki reuses such a Source
+when its Markdown body still matches the extracted text, including on the older
+hash-suffixed paths. If the body was edited or extraction changed, the new import
+gets a separate path and the earlier file stays intact.
+
 Structured text (JSON, YAML, CSV/TSV, XML and local HTML listings) is preserved in
 Markdown code fences. Local HTML uses a `text` fence so it cannot become an
 interactive HTML View. Web-page capture uses the URL adapter already on `dev`

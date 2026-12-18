@@ -1,20 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  CircleCheck,
-  FileText,
-  LoaderCircle,
-  RefreshCw,
-  Unlink,
-} from 'lucide-react';
+import { CircleCheck, FileText, LoaderCircle, RefreshCw } from 'lucide-react';
 
 import { listBrokenLinks, type BrokenLink } from '@/api';
 import { InlineFeedback } from '@/components/ui/inline-feedback';
-import { C } from '@/lib/design';
+import { ViewEmpty, ViewHeader, ViewIconButton, ViewSectionHeading } from '@/components/ui/view-header';
 import {
   brokenLinkSummary,
   groupBrokenLinks,
   linkDiagnosticsMode,
 } from '@/lib/link-diagnostics';
+import { useI18n } from '@/lib/I18nContext';
 
 interface LinksViewProps {
   workspaceSlug: string;
@@ -22,6 +17,7 @@ interface LinksViewProps {
 }
 
 export function LinksView({ workspaceSlug, onOpenPage }: LinksViewProps) {
+  const { t } = useI18n();
   const [links, setLinks] = useState<BrokenLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -68,75 +64,49 @@ export function LinksView({ workspaceSlug, onOpenPage }: LinksViewProps) {
   }, [refresh]);
 
   return (
-    <section style={{ width: 'min(760px, 100%)', margin: '0 auto' }}>
-      <header style={{ marginBottom: 28 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, marginBottom: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Unlink size={20} color={C.accent} strokeWidth={1.8} />
-            <h1 className="page-title page-title--compact" style={{ margin: 0 }}>Links</h1>
-          </div>
-          <button type="button" onClick={() => { void refresh(); }} disabled={refreshing} style={refreshButtonStyle}>
-            <RefreshCw size={13} className={refreshing ? 'animate-spin' : undefined} />
-            <span>Refresh</span>
-          </button>
-        </div>
-        <p style={{ margin: 0, maxWidth: 610, color: C.muted, fontSize: 13.5, lineHeight: 1.65 }}>
-          A read-only check of internal links. Paths are matched exactly, including letter
-          case. Results update when you open this view, choose Refresh, or return to this window.
-        </p>
-      </header>
+    <section style={{ width: 'min(860px, 100%)' }}>
+      <ViewHeader
+        title={t('Broken links')}
+        description={t('Links to pages that don’t exist yet.')}
+        actions={(
+          <ViewIconButton label={t('Refresh')} onClick={() => { void refresh(); }} disabled={refreshing}>
+            <RefreshCw size={14} className={refreshing ? 'animate-spin' : undefined} />
+          </ViewIconButton>
+        )}
+      />
 
       {mode === 'loading' ? (
-        <div style={emptyStyle}><LoaderCircle size={17} className="animate-spin" /> Checking links…</div>
+        <ViewEmpty><LoaderCircle size={15} className="animate-spin" /> {t('Checking links…')}</ViewEmpty>
       ) : mode === 'error' ? (
         <InlineFeedback
-          title="Could not inspect links"
+          title={t('Could not inspect links')}
           description={error}
           action={(
-            <button type="button" onClick={() => { void refresh(); }} disabled={refreshing} style={retryStyle}>
-              <RefreshCw size={12} /> Retry
+            <button type="button" onClick={() => { void refresh(); }} disabled={refreshing} className="inline-flex items-center gap-1 text-meta font-semibold text-red">
+              <RefreshCw size={12} /> {t('Retry')}
             </button>
           )}
         />
       ) : mode === 'clean' ? (
-        <div style={cleanStyle} aria-live="polite">
-          <span style={cleanIconStyle}><CircleCheck size={21} /></span>
-          <div>
-            <strong style={{ display: 'block', color: C.ink2, fontSize: 14, marginBottom: 3 }}>
-              No broken links
-            </strong>
-            <span style={{ color: C.muted, fontSize: 12.5 }}>
-              All checked internal targets resolve in the current Space tree.
-            </span>
-          </div>
-        </div>
+        <ViewEmpty><CircleCheck size={15} className="text-green" aria-hidden /> {t('No broken links.')}</ViewEmpty>
       ) : (
         <div aria-live="polite">
-          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 12 }}>
-            <h2 style={{ margin: 0, color: C.ink2, fontSize: 12, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-              Needs attention
-            </h2>
-            <span style={{ color: C.red, fontSize: 11.5, fontWeight: 650 }}>
-              {brokenLinkSummary(links.length)}
-            </span>
-          </div>
-          <ol style={{ display: 'grid', gap: 10, margin: 0, padding: 0, listStyle: 'none' }}>
+          <ViewSectionHeading meta={brokenLinkSummary(links.length)}>{t('Needs attention')}</ViewSectionHeading>
+          <ol className="view-list">
             {groups.map((group) => (
-              <li key={group.sourcePath} style={sourceCardStyle}>
-                <button type="button" onClick={() => onOpenPage(group.sourcePath)} style={sourceButtonStyle}>
-                  <span style={fileIconStyle}><FileText size={16} /></span>
-                  <span style={{ minWidth: 0, textAlign: 'left' }}>
-                    <strong style={{ display: 'block', color: C.ink2, fontSize: 13.5, fontWeight: 630, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {group.sourceTitle || group.sourcePath}
-                    </strong>
-                    <code style={{ color: C.muted, fontSize: 11.5 }}>{group.sourcePath}</code>
+              <li key={group.sourcePath} className="pb-1.5">
+                <button type="button" onClick={() => onOpenPage(group.sourcePath)} className="view-row">
+                  <span className="view-row-icon"><FileText size={16} aria-hidden /></span>
+                  <span className="view-row-title">
+                    {group.sourceTitle || group.sourcePath}
+                    <span className="view-row-detail">{group.sourcePath}</span>
                   </span>
                 </button>
-                <ul style={{ margin: '12px 0 0 42px', padding: 0, listStyle: 'none', display: 'grid', gap: 7 }}>
+                <ul aria-label={`Missing pages linked from ${group.sourceTitle || group.sourcePath}`} className="m-0 grid list-none gap-0.5 p-0 pl-[34px]">
                   {group.targets.map((target) => (
-                    <li key={target} style={{ display: 'flex', alignItems: 'center', gap: 8, color: C.ink2, fontSize: 12.5 }}>
-                      <span aria-hidden style={{ width: 5, height: 5, borderRadius: '50%', background: C.red, flexShrink: 0 }} />
-                      Missing target <code style={targetCodeStyle}>{target}</code>
+                    <li key={target} className="flex min-w-0 items-center gap-2 text-small text-text-secondary">
+                      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-red" />
+                      <span className="min-w-0 break-words">{target}</span>
                     </li>
                   ))}
                 </ul>
@@ -148,50 +118,3 @@ export function LinksView({ workspaceSlug, onOpenPage }: LinksViewProps) {
     </section>
   );
 }
-
-const retryStyle: React.CSSProperties = {
-  display: 'inline-flex', alignItems: 'center', gap: 5, border: 'none', background: 'transparent',
-  color: C.red, fontSize: 12, fontWeight: 650, cursor: 'pointer', padding: '3px 5px',
-};
-
-const refreshButtonStyle: React.CSSProperties = {
-  display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 9px',
-  border: `1px solid ${C.line}`, borderRadius: 7, background: C.panel,
-  color: C.ink2, fontSize: 12, fontWeight: 620, cursor: 'pointer',
-};
-
-const emptyStyle: React.CSSProperties = {
-  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 150,
-  border: `1px dashed ${C.line}`, borderRadius: 11, color: C.muted, fontSize: 12.5,
-};
-
-const cleanStyle: React.CSSProperties = {
-  display: 'flex', alignItems: 'center', gap: 14, padding: '20px 18px', borderRadius: 11,
-  border: `1px solid ${C.greenTintBorder}`, background: C.greenBgSoft,
-};
-
-const cleanIconStyle: React.CSSProperties = {
-  width: 38, height: 38, display: 'grid', placeItems: 'center', flexShrink: 0,
-  borderRadius: 11, color: C.green, background: C.panel,
-  border: `1px solid ${C.greenTintBorder}`,
-};
-
-const sourceCardStyle: React.CSSProperties = {
-  padding: '15px 16px 16px', border: `1px solid ${C.line}`, borderRadius: 11,
-  background: C.panel,
-};
-
-const sourceButtonStyle: React.CSSProperties = {
-  display: 'flex', alignItems: 'center', gap: 10, width: '100%', padding: 0,
-  border: 'none', background: 'transparent', cursor: 'pointer',
-};
-
-const fileIconStyle: React.CSSProperties = {
-  width: 32, height: 32, display: 'grid', placeItems: 'center', flexShrink: 0,
-  borderRadius: 9, color: C.accent, background: C.accentSoft,
-};
-
-const targetCodeStyle: React.CSSProperties = {
-  padding: '2px 6px', borderRadius: 5, color: C.red, background: C.redSoft,
-  fontSize: 11.5, overflowWrap: 'anywhere',
-};
