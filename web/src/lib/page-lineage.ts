@@ -1,3 +1,5 @@
+import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
+
 export interface CommitProvenance {
   oid: string;
   summary: string;
@@ -47,32 +49,34 @@ export { sourceUrlFromDocument as sourceOriginalUrl } from './page-frontmatter.t
 
 function frontmatterSources(document: string): string[] {
   const match = document.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  if (!match) return [];
-  const lines = match[1].split(/\r?\n/);
-  const values: string[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const field = lines[index].match(/^sources\s*:\s*(.*?)\s*$/);
-    if (!field) continue;
-    if (field[1]) {
-      const inline = field[1].trim();
-      const entries = inline.startsWith('[') && inline.endsWith(']')
-        ? inline.slice(1, -1).split(',')
-        : [inline];
-      values.push(...entries);
-    } else {
-      for (let item = index + 1; item < lines.length; item += 1) {
-        const entry = lines[item].match(/^\s+-\s+(.+?)\s*$/);
-        if (!entry) break;
-        values.push(entry[1]);
-      }
+  if (!match || !match[1].includes('sources')) return [];
+  // serde_yaml emits indentless sequences after an Agent edit. Read literal
+  // scalar nodes only, without expanding aliases or constructing nested data.
+  try {
+    const header = parseDocument(match[1], { logLevel: 'silent' });
+    if (header.errors.length || !isMap(header.contents)) return [];
+    const sources: unknown = header.contents.get('sources', true);
+    if (isScalar(sources) && typeof sources.value === 'string' && sources.value.includes(',')) {
+      // Only split legacy scalar lists when each part is a complete path.
+      const entries = sources.value.split(',').map(normalizeSourceRef);
+      if (entries.every((path): path is string => path !== null)) return [...new Set(entries)];
     }
-    break;
+    const paths = new Set<string>();
+    for (const item of isSeq(sources) ? sources.items : [sources]) {
+      if (!isScalar(item) || typeof item.value !== 'string') continue;
+      const path = normalizeSourceRef(item.value);
+      if (path) paths.add(path);
+    }
+    return [...paths];
+  } catch {
+    // Malformed frontmatter must not prevent reading the page.
+    return [];
   }
-  return [...new Set(values.map(normalizeSourceRef).filter((value): value is string => !!value))];
 }
 
 function normalizeSourceRef(raw: string): string | null {
-  const value = raw.trim().replace(/^['"]|['"]$/g, '');
+  const value = raw.trim();
+  if (value.includes('\\') || value.includes(':') || value.includes('\0')) return null;
   const relative = value.startsWith('.cowiki/sources/')
     ? value.slice('.cowiki/sources/'.length)
     : value.startsWith('sources/')

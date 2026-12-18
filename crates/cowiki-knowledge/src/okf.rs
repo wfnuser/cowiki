@@ -205,7 +205,7 @@ pub fn parse_metadata(content: &str) -> OkfMetadata {
         description: string_field("description").or_else(|| string_field("summary")),
         tags: list_field("tags"),
         aliases: list_field("aliases"),
-        sources: list_field("sources"),
+        sources: mapping.as_ref().map(source_references).unwrap_or_default(),
         status,
         stale_after: string_field("stale_after"),
         trust_tier,
@@ -245,10 +245,7 @@ pub fn apply_agent_edit_trust_reset(
         .unwrap_or_else(|| fallback_title.to_string());
     set_if_missing_or_blank(&mut mapping, "title", Value::String(heading_title));
 
-    let mut merged_sources = mapping
-        .get(Value::String("sources".into()))
-        .map(yaml_to_string_list)
-        .unwrap_or_default();
+    let mut merged_sources = source_references(&mapping);
     for source in added_sources {
         let trimmed = source.trim();
         if !trimmed.is_empty() && !merged_sources.iter().any(|existing| existing == trimmed) {
@@ -305,6 +302,25 @@ fn yaml_to_bool(value: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+fn source_references(mapping: &Mapping) -> Vec<String> {
+    let Some(value) = mapping.get("sources") else {
+        return Vec::new();
+    };
+    // A scalar such as "report, 2026.md" names one file. Keep support for
+    // legacy comma-separated Markdown references and external identifiers.
+    if let Some(single) = value.as_str().map(str::trim) {
+        if single.contains(',')
+            && local_source_path(single).is_some()
+            && !single
+                .split(',')
+                .all(|part| local_source_path(part.trim()).is_some())
+        {
+            return vec![single.to_string()];
+        }
+    }
+    yaml_to_string_list(value)
 }
 
 fn yaml_to_string_list(value: &Value) -> Vec<String> {
@@ -1408,6 +1424,24 @@ fn display_relative_path(path: &Path) -> String {
         .join("/")
 }
 
+/// The reader resolves canonical, legacy and bare Source paths under the
+/// same directory. External IDs and unsafe paths are not local references.
+fn local_source_path(value: &str) -> Option<String> {
+    let relative = value
+        .strip_prefix(".cowiki/sources/")
+        .or_else(|| value.strip_prefix("sources/"))
+        .unwrap_or(value);
+    if relative.contains(['\\', ':', '\0'])
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.'))
+        || !relative.to_ascii_lowercase().ends_with(".md")
+    {
+        return None;
+    }
+    Some(format!("{RAW_SOURCES_DIR}/{relative}"))
+}
+
 /// Validate a local CoWiki Space against OKF v0.3 RFC-2119 conformance rules
 /// (read-only; never mutates any file in the Space).
 pub fn validate_bundle(
@@ -1620,6 +1654,8 @@ pub fn validate_bundle(
     markdown_files.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut redirects: HashMap<String, String> = HashMap::new();
+    let mut readable_sources = HashSet::new();
+    let mut source_refs = Vec::new();
     for (rel, full_path) in &markdown_files {
         let content = match std::fs::read_to_string(full_path) {
             Ok(content) => content,
@@ -1635,6 +1671,9 @@ pub fn validate_bundle(
             }
         };
 
+        if check_links && rel.starts_with(".cowiki/sources/") {
+            readable_sources.insert(rel.as_str());
+        }
         let kind = DocumentKind::from_path(Path::new(rel));
         match kind {
             DocumentKind::Index => {
@@ -1856,6 +1895,11 @@ pub fn validate_bundle(
         }
 
         if check_links && !rel.starts_with(".cowiki/") {
+            let paths: BTreeSet<_> = source_references(&mapping)
+                .iter()
+                .filter_map(|value| local_source_path(value))
+                .collect();
+            source_refs.extend(paths.into_iter().map(|path| (rel, path)));
             for (target, kind) in crate::knowledge_index::extract_links(body, rel) {
                 let target_trimmed = target.trim_end_matches('/');
                 let resolved = match kind {
@@ -1877,6 +1921,19 @@ pub fn validate_bundle(
                     );
                 }
             }
+        }
+    }
+
+    // Reuse the no-follow walk above. Never open a path supplied by frontmatter.
+    for (page, source) in source_refs {
+        if !readable_sources.contains(source.as_str()) {
+            push_issue(
+                "broken_source",
+                "warning",
+                "SHOULD",
+                page,
+                format!("Missing or unreadable local Source '{source}'."),
+            );
         }
     }
 
@@ -2510,6 +2567,93 @@ mod tests {
         assert!(updated.contains("owner: security-team"));
         assert!(updated.contains("custom_flag: 42"));
         assert!(updated.contains("Rotate tokens weekly."));
+    }
+
+    #[test]
+    fn agent_edit_sources_match_the_reader_fixture() {
+        let page = "---\ntype: Note\ntitle: Delivery\nsources:\n  - .cowiki/sources/policy.md\nverified: true\ntrust_tier: human_verified\n---\n\n# Delivery\n";
+        let updated = apply_agent_edit_trust_reset(
+            page,
+            "Delivery",
+            &[
+                ".cowiki/sources/policy.md".into(),
+                ".cowiki/sources/research/notes, 2026.md".into(),
+            ],
+            Some("2026-11-22"),
+        )
+        .unwrap();
+        assert_eq!(updated, include_str!("../tests/fixtures/agent-sources.md"));
+    }
+
+    #[test]
+    fn validate_bundle_checks_only_declared_local_sources_when_checking_links() {
+        let bundle = tempfile::tempdir().unwrap();
+        let root = bundle.path();
+        std::fs::write(root.join("index.md"), root_index()).unwrap();
+        let sources = root.join(RAW_SOURCES_DIR);
+        std::fs::create_dir_all(sources.join("research")).unwrap();
+        std::fs::write(
+            sources.join("research/notes, 2026.md"),
+            "---\ntype: Source\n---\n# Notes\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("delivery.md"),
+            include_str!("../tests/fixtures/agent-sources.md"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("other.md"),
+            "---\ntype: Note\nsources: [sources/policy.md, policy.md, https://example.org/a.md, '../ignored.md', id:123]\n---\n# Other\n",
+        ).unwrap();
+        std::fs::write(
+            root.join("scalar.md"),
+            "---\ntype: Note\nsources: 'research/notes, 2026.md'\n---\n# Scalar\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("plain.md"), "---\ntype: Note\n---\n# Plain\n").unwrap();
+
+        let report = validate_bundle(root, None, true).unwrap();
+        assert!(report.valid);
+        assert_eq!(report.warning_count, 2);
+        assert_eq!(report.summary_by_code.get("broken_source"), Some(&2));
+        assert_eq!(report.issues[0].path, "delivery.md");
+        assert_eq!(report.issues[1].path, "other.md");
+        assert!(report
+            .issues
+            .iter()
+            .all(|issue| issue.message.contains(".cowiki/sources/policy.md")));
+        assert!(validate_bundle(root, None, false)
+            .unwrap()
+            .issues
+            .is_empty());
+
+        std::fs::write(
+            sources.join("policy.md"),
+            "---\ntype: Source\n---\n# Policy\n",
+        )
+        .unwrap();
+        assert!(validate_bundle(root, None, true).unwrap().issues.is_empty());
+    }
+
+    #[test]
+    fn validate_bundle_does_not_follow_links_or_accept_unreadable_sources() {
+        let bundle = tempfile::tempdir().unwrap();
+        let root = bundle.path();
+        let dir = root.join(RAW_SOURCES_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("index.md"), root_index()).unwrap();
+        std::fs::write(
+            root.join("doc.md"),
+            "---\ntype: Note\nsources: unreadable.md, linked.md\n---\n# Doc\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("unreadable.md"), [0xff]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("index.md"), dir.join("linked.md")).unwrap();
+        let report = validate_bundle(root, None, true).unwrap();
+        assert_eq!(report.summary_by_code.get("unreadable_utf8"), Some(&1));
+        assert_eq!(report.summary_by_code.get("broken_source"), Some(&2));
     }
 
     #[test]

@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { PageReader } from '../../src/components/PageReader';
 import { CommentsProvider, CommentsPanel, CommentsHeaderToggle, commentMarkdownComponents } from '../../src/components/PageCommentsLayer';
+import { pageLineage } from '../../src/lib/page-lineage';
 import type { PageCommentStore } from '../../src/lib/page-comment-store';
 import '../../src/index.css';
 
@@ -11,7 +12,11 @@ const store: PageCommentStore = {
   create: async () => { throw new Error('Read-only fixture'); },
   setResolved: async () => undefined, delete: async () => undefined,
 };
-const evidence = { sources: ['.cowiki/sources/interview.md'], agents: [{ name: 'Codex', changeId: 'change-1', task: 'Organize the team discussion into portable knowledge.' }], commit: { oid: '0123456789abcdef', author: 'wfnuser', summary: 'Document local-first collaboration', committedAt: 1789182846 }, review: { id: 'review-1', number: 12, title: 'Knowledge ownership and collaboration' } };
+const evidence = pageLineage('---\ntype: Note\nsources:\n- .cowiki/sources/interview.md\n---\n', {
+  agents: [{ name: 'Codex', changeId: 'change-1', task: 'Organize the team discussion into portable knowledge.' }],
+  commit: { oid: '0123456789abcdef', author: 'wfnuser', summary: 'Document local-first collaboration', committedAt: 1789182846 },
+  review: { id: 'review-1', number: 12, title: 'Knowledge ownership and collaboration' },
+});
 function Fixture() {
   const articleRef = useRef<HTMLElement>(null);
   const [other, setOther] = useState(false);

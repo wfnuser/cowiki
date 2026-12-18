@@ -334,7 +334,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "validate_okf",
-            "description": "Validate the current Space against OKF v0.3 conformance, staleness, trust-reset, redirect, and link diagnostics (read-only).",
+            "description": "Validate the current Space against OKF v0.3 conformance, staleness, trust-reset, redirect, link and local Source diagnostics (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -443,7 +443,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("stale.md"),
-            "---\ntype: Note\ntitle: Stale Draft\ntrust_tier: agent_draft\nverified: true\ngenerated: true\nstale_after: \"2024-01-01\"\n---\n\n# Stale Draft\n\nNeeds re-verification.\n",
+            "---\ntype: Note\ntitle: Stale Draft\nsources: .cowiki/sources/missing.md\ntrust_tier: agent_draft\nverified: true\ngenerated: true\nstale_after: \"2024-01-01\"\n---\n\n# Stale Draft\n\nNeeds re-verification.\n",
         )
         .unwrap();
 
@@ -500,6 +500,7 @@ mod tests {
         assert_eq!(structured["valid"], false);
         assert_eq!(structured["summaryByCode"]["trust_reset_violation"], 1);
         assert_eq!(structured["summaryByCode"]["expired_stale_after"], 1);
+        assert_eq!(structured["summaryByCode"]["broken_source"], 1);
     }
 
     #[test]

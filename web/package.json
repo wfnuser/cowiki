@@ -91,7 +91,8 @@
     "roughjs": "4.6.6",
     "shadcn": "^4.7.0",
     "tailwind-merge": "^3.6.0",
-    "tailwindcss": "^4.3.0"
+    "tailwindcss": "^4.3.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
