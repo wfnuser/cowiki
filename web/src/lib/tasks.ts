@@ -32,6 +32,10 @@ export interface TaskItem {
   doneDate: string | null;
   priority: TaskPriority | null;
   tags: string[];
+  taskId: string | null;
+  assignee: string | null;
+  assignedBy: string | null;
+  issueUrl: string | null;
   /** Day of the journal entry that contains the task, if any. */
   journalDate: string | null;
 }
@@ -57,6 +61,41 @@ const LOGSEQ_PRIORITIES: Record<string, TaskPriority> = { A: 'high', B: 'medium'
 const LOGSEQ_DATE = /^\s*(SCHEDULED|DEADLINE):\s*<(\d{4}-\d{2}-\d{2})[^>]*>/;
 const INLINE_FIELD = /[[(]\s*(due|scheduled|start|completion|done)\s*::\s*(\d{4}-\d{2}-\d{2})\s*[\])]/gi;
 const TAG = /(^|\s)#([\p{L}\p{N}_/-]+)/gu;
+
+export type TaskScope = 'team' | 'mine' | 'sent' | 'unassigned';
+
+export function taskHandle(value: string | null): string | null {
+  const handle = value?.trim().replace(/^@/, '').toLowerCase();
+  return handle && /^[a-z0-9][a-z0-9_-]{0,38}$/.test(handle) ? handle : null;
+}
+
+export function filterTasks(items: TaskItem[], scope: TaskScope, me: string | null): TaskItem[] {
+  const handle = taskHandle(me);
+  switch (scope) {
+    case 'mine': return items.filter(item => handle !== null && item.assignee === handle);
+    case 'sent': return items.filter(item => handle !== null && item.assignedBy === handle && item.assignee !== null);
+    case 'unassigned': return items.filter(item => !item.assignee);
+    case 'team': return items;
+  }
+}
+
+// Only standalone fields, never mentions or Markdown link labels. Skip inline
+// code examples when both reading and replacing the fields.
+const ASSIGNMENT = /(\x60+).*?\1|(^|[ \t])\[(assignee|assigned-by)::[ \t]*@([a-z0-9][a-z0-9_-]{0,38})\](?=[ \t]|$)/gi;
+const TASK_ID = /<!-- cowiki-task:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}) -->/i;
+const ISSUE = /\[[^\]\r\n]+\]\((https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\/issues\/[1-9]\d*)\)/i;
+
+function assignmentFields(source: string) {
+  let assignee: string | null = null;
+  let assignedBy: string | null = null;
+  const body = source.replace(ASSIGNMENT, (match, code, _space, key, user) => {
+    if (code) return match;
+    if (key.toLowerCase() === 'assignee') assignee = taskHandle(user);
+    else assignedBy = taskHandle(user);
+    return '';
+  });
+  return { assignee, assignedBy, body, taskId: TASK_ID.exec(body)?.[1] ?? null };
+}
 
 function emojiDate(text: string, emoji: string): string | null {
   const match = new RegExp(`${emoji}\\uFE0F?\\s*${DATE}`, 'u').exec(text);
@@ -121,11 +160,19 @@ export function parseTaskLine(line: string): Omit<TaskItem, 'path' | 'line' | 'j
   const logseqPriority = syntax === 'logseq' ? /\[#([ABC])\]/.exec(rest)?.[1] : undefined;
   const priority = PRIORITIES.find(([, emoji]) => rest.includes(emoji))?.[0]
     ?? (logseqPriority ? LOGSEQ_PRIORITIES[logseqPriority] : null);
-  const tags = [...rest.matchAll(TAG)].map((match) => match[2]);
-  const text = stripMetadata(syntax === 'logseq' ? rest.replace(/\[#[ABC]\]\s*/, '') : rest);
+  const { taskId, assignee, assignedBy, body } = assignmentFields(rest);
+  const issue = ISSUE.exec(body);
+  const title = body.replace(TASK_ID, '').replace(ISSUE, '');
+  const tags = [...title.matchAll(TAG)].map((match) => match[2]);
+  const text = stripMetadata(syntax === 'logseq' ? title.replace(/\[#[ABC]\]\s*/, '') : title)
+    || (issue ? '#' + issue[1].split('/').pop() : '');
   if (!text && syntax === 'checkbox' && status === 'todo') return null;
   return {
     raw: line,
+    taskId,
+    assignee,
+    assignedBy,
+    issueUrl: issue?.[1] ?? null,
     text,
     status,
     syntax,
@@ -242,6 +289,21 @@ function editTaskLine(content: string, task: Pick<TaskItem, 'line' | 'raw'>, edi
 
 export type BoardStatus = 'todo' | 'doing' | 'done';
 
+function assignLine(line: string, assignee: string | null, actor: string | null): string {
+  const { body, taskId } = assignmentFields(line);
+  if (assignee === null) return body;
+  const to = taskHandle(assignee);
+  const by = taskHandle(actor);
+  if (!to || !by) throw new Error('Invalid task handle.');
+  const metadata = ' [assignee:: @' + to + '] [assigned-by:: @' + by + ']';
+  const id = taskId ? '' : ' <!-- cowiki-task:' + crypto.randomUUID() + ' -->';
+  return body.replace(/(?:[ \t]+\^[\w-]+)?[ \t]*$/, suffix => metadata + id + suffix);
+}
+
+export function applyTaskAssignment(content: string, task: TaskItem, assignee: string | null, actor: string | null): string {
+  return editTaskLine(content, task, line => assignLine(line, assignee, actor));
+}
+
 /**
  * The line with its status set: Obsidian Tasks' `[/]` for in progress and a
  * `✅ YYYY-MM-DD` stamp when done; Logseq lines change only their TODO / DOING /
@@ -314,10 +376,11 @@ export function weekBoard(tasks: TaskItem[], first: string, last: string): WeekB
 }
 
 /** Markdown for a new task, using Obsidian Tasks' due-date marker. */
-export function newTaskLine(text: string, due: string | null = null): string {
+export function newTaskLine(text: string, due: string | null = null, assignee: string | null = null, actor: string | null = null): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!clean) throw new Error('Task text is empty.');
-  return `- [ ] ${clean}${due ? ` 📅 ${due}` : ''}`;
+  const line = `- [ ] ${clean}${due ? ` 📅 ${due}` : ''}`;
+  return assignee === null ? line : assignLine(line, assignee, actor);
 }
 
 /**
@@ -437,7 +500,8 @@ export function tabBoard(
   };
 }
 
-/** Stable identity of a task across reloads (path + original line text). */
-export function taskKey(task: Pick<TaskItem, 'path' | 'line' | 'raw'>): string {
+/** First assignment adds a stable identity; plain tasks need no migration. */
+export function taskKey(task: Pick<TaskItem, 'path' | 'line' | 'raw' | 'taskId'>): string {
+  if (task.taskId) return task.taskId;
   return `${task.path}\u0000${task.line}\u0000${task.raw}`;
 }
