@@ -24,7 +24,7 @@ own writes, Git history, or review state.
 | `get_space_context` | Return the selected Space root and OKF context (`0.1` / `0.2` / `0.3`). |
 | `search_pages` | Search indexed titles and Markdown bodies with OKF v0.3 governance filtering and redirect resolution. |
 | `hybrid_search` | Run budgeted section-level BM25 retrieval with hub-dampened 1-hop/2-hop link-graph expansion and line-range citations. |
-| `get_page` | Read a page and its parsed OKF v0.3 metadata by its Space-relative path. |
+| `get_page` | Read a full page or an exact range of file lines, with parsed OKF v0.3 metadata. |
 | `list_backlinks` | Find pages that link to a document. |
 | `list_broken_links` | List unresolved internal Markdown links and wikilinks in the Space. |
 | `validate_okf` | Run read-only OKF v0.3 conformance, staleness, trust-reset, redirect, and link diagnostics. |
@@ -41,6 +41,32 @@ The embedded server deliberately has no write, ingest, commit, branch, merge,
 or review tools. Agents edit ordinary Markdown with their filesystem tools.
 The desktop app owns Live versus Background mode, Agent Changes, checkpoints,
 merge, and discard.
+
+## Check a citation
+
+For a `hybrid_search` citation such as `guide.md#L12-L15`, call `get_page`
+with the relative path and both line numbers.
+
+```json
+{"path":"guide.md","start_line":12,"end_line":15}
+```
+
+Lines are 1-based and inclusive, counting YAML frontmatter and blank lines.
+The result includes `excerpt`, `citation`, `startLine`, `endLine`, `totalLines`,
+`fileSha256`, page metadata and provenance. The excerpt preserves the original
+line endings. Each range can contain up to 200 lines and 32 KiB of Markdown.
+Invalid, out-of-bounds or oversized requests return a tool error. Split long
+passages into smaller ranges.
+
+To check adjacent lines in the same revision, pass the previous
+`fileSha256` as `expected_file_sha256` with the new range. If any byte of the
+file has changed, the call returns an error. Search again before citing it.
+Without a prior digest, check the returned passage against the search result.
+
+For editing, first read the full page with only `{"path":"guide.md"}`.
+This preserves the existing `body` response. Ranged reads omit `body` so an
+excerpt cannot be mistaken for a complete document. The desktop still
+reads the file locally to compute the digest and parse the metadata.
 
 ## Agent workflow
 
