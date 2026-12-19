@@ -20,6 +20,8 @@ test('real reader keeps lineage beside prose, coordinates comments and isolates 
   await trigger.click();
   const panel = page.getByRole('complementary', { name: 'Sources & records' });
   await expect(panel.getByText('Team discussion: knowledge ownership')).toBeVisible();
+  await panel.getByRole('button', { name: 'Open Source' }).click();
+  await expect(page.locator('output')).toHaveText('.cowiki/sources/interview.md');
   const articleBox = await page.locator('article.prose').boundingBox();
   const panelBox = await panel.boundingBox();
   expect(panelBox!.x).toBeGreaterThanOrEqual(articleBox!.x + articleBox!.width - 1);

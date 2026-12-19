@@ -29,6 +29,14 @@ own writes, Git history, or review state.
 | `list_broken_links` | List unresolved internal Markdown links and wikilinks in the Space. |
 | `validate_okf` | Run read-only OKF v0.3 conformance, staleness, trust-reset, redirect, and link diagnostics. |
 
+With `check_links` enabled (the default), `validate_okf` reports a
+`broken_source` warning on each page that references a missing or unreadable
+local Markdown Source. References in `sources` may use `.cowiki/sources/`,
+the legacy `sources/` prefix, or a filename relative to the Source folder.
+Prefer a YAML list with one path per item. Repeated references to the same
+file produce a single warning per page. Pages without Sources are fine.
+The check does not follow symlinks, fetch external URLs, or modify files.
+
 The embedded server deliberately has no write, ingest, commit, branch, merge,
 or review tools. Agents edit ordinary Markdown with their filesystem tools.
 The desktop app owns Live versus Background mode, Agent Changes, checkpoints,
