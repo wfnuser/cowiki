@@ -67,7 +67,11 @@ impl LineRange {
 }
 
 pub(super) fn read(engine: &LocalEngine, slug: &str, args: &Value) -> Result<Value, String> {
-    let path = super::required_string(args, "path")?;
+    // File names are literal. Trimming a citation path can select another page.
+    let path = args["path"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("'path' must be a non-empty string")?;
     let range = LineRange::parse(args)?;
     let page = engine.get_page_by_path(slug, path)?;
     let Some(range) = range else {
@@ -79,11 +83,11 @@ pub(super) fn read(engine: &LocalEngine, slug: &str, args: &Value) -> Result<Val
 
     // Digest, metadata and excerpt all come from the same file read.
     let digest = format!("{:x}", Sha256::digest(page.body.as_bytes()));
-    if args.get("expected_file_sha256").is_some() {
-        let expected = super::required_string(args, "expected_file_sha256")?;
-        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("expected_file_sha256 must be a 64-digit hexadecimal file digest.".into());
-        }
+    if let Some(value) = args.get("expected_file_sha256") {
+        let expected = value
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("expected_file_sha256 must be a 64-digit hexadecimal file digest.")?;
         if !digest.eq_ignore_ascii_case(expected) {
             return Err("Page changed. Run hybrid_search again and check the new citation.".into());
         }
@@ -217,6 +221,39 @@ mod tests {
             "## Section 120\n\nTargetphrase 规则 120\n\n"
         );
         assert!(!part.to_string().contains("Unrelated"));
+    }
+
+    #[test]
+    fn citation_paths_and_revision_tokens_are_literal() {
+        let (temp, engine, slug) = setup();
+        let root = temp.path().join("space");
+        let name = " sync.md";
+        std::fs::write(root.join(name), "# Separate page\nLiteral name.").unwrap();
+        let result = page_result(
+            &engine,
+            &slug,
+            json!({"path": name, "start_line": 1, "end_line": 1}),
+        );
+        let part = &result["structuredContent"];
+        assert_eq!(part["citation"], " sync.md#L1-L1");
+        assert_eq!(part["excerpt"], "# Separate page\n");
+        let full = page_result(&engine, &slug, json!({"path": name}));
+        assert_eq!(
+            full["structuredContent"]["body"],
+            "# Separate page\nLiteral name."
+        );
+        let digest = part["fileSha256"].as_str().unwrap();
+        let check = |expected: String| {
+            page_result(
+                &engine,
+                &slug,
+                json!({
+                    "path": name, "start_line": 2, "end_line": 2, "expected_file_sha256": expected
+                }),
+            )
+        };
+        assert_eq!(check(digest.to_ascii_uppercase())["isError"], false);
+        assert_eq!(check(format!(" {digest}"))["isError"], true);
     }
 
     #[test]
