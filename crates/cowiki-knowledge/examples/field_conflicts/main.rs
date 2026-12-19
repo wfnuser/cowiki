@@ -105,6 +105,49 @@ fn parse_value(raw: &str) -> Option<(&'static str, String)> {
     Some((kind, number))
 }
 
+// The general-purpose OKF reader tolerates malformed fields by applying
+// defaults. A policy comparison must not turn an unreadable scope into
+// "default", or an invalid lifecycle marker into an active page.
+fn comparable_header(yaml: &str) -> bool {
+    let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(yaml) else {
+        return false;
+    };
+    for key in [
+        "scope",
+        "status",
+        "stale_after",
+        "redirect_to",
+        "trust_tier",
+    ] {
+        if let Some(value) = map.get(key) {
+            let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if key == "trust_tier"
+                && !okf::VALID_TRUST_TIERS
+                    .iter()
+                    .any(|tier| tier.eq_ignore_ascii_case(text))
+            {
+                return false;
+            }
+        }
+    }
+    // Require explicit YAML booleans when these flags are present.
+    for key in ["verified", "generated"] {
+        if map.get(key).is_some_and(|v| !v.is_bool()) {
+            return false;
+        }
+    }
+    let flag = |key: &str| map.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let tier = map
+        .get("trust_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let verified = flag("verified") || tier.eq_ignore_ascii_case("human_verified");
+    !(verified && (flag("generated") || tier.eq_ignore_ascii_case("agent_draft")))
+}
+
 // Parse the original Markdown so a fenced example split across retrieval
 // chunks cannot look like a real policy. Only top-level, one-line paragraphs
 // fully within the cited unit are eligible.
@@ -112,7 +155,7 @@ fn field_lines<'a>(markdown: &'a str, fields: &[String]) -> Vec<(usize, &'a str,
     let Ok((header, body)) = okf::split_frontmatter(markdown) else {
         return Vec::new();
     };
-    if header.is_some_and(|yaml| serde_yaml::from_str::<serde_yaml::Mapping>(yaml).is_err()) {
+    if header.is_some_and(|yaml| !comparable_header(yaml)) {
         return Vec::new();
     }
     let mut lines = Vec::new();

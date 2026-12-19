@@ -53,6 +53,7 @@ An empty `comparisons` array means no eligible field was found. Retrieval is bud
 - Use a standalone, single-line paragraph with an exact label followed by `:` or `：`. Matching ignores ASCII case. Headings, fenced and inline code examples, quotes, lists and YAML metadata are excluded.
 - Supported values include unsigned numbers and decimals, percentages, hours, days, months, years, valid ISO dates, enabled/disabled and allowed/forbidden values in English or Chinese. The example keeps different units separate.
 - Only current active pages participate. Each comparison requires at least one page with `verified: true` or `trust_tier: human_verified`. Stale pages and redirect stubs are excluded.
+- The example skips ambiguous governance metadata. Scope, status, expiry, redirect and trust tier must be nonempty strings when supplied. Use YAML booleans for `verified` and `generated`. A generated or agent-draft page cannot also be marked human-verified.
 - General prose, inferred synonyms, exceptions and retired-policy regression detection are outside this experiment. It never selects a winning policy or applies a repair.
 
 Run the offline tests with `cargo test --manifest-path crates/cowiki-knowledge/Cargo.toml --example field_conflicts`.

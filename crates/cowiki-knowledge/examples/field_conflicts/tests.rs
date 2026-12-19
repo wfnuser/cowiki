@@ -117,3 +117,42 @@ fn distinguishes_matched_values_from_a_missing_comparison() {
     let equal = check(&a, "# Notes\n\n备份周期: 24 hours", &["备份周期"]);
     assert_eq!(equal.comparisons[0].outcome, Outcome::SameValue);
 }
+
+#[test]
+fn malformed_governance_cannot_fall_back_to_a_verified_default_scope() {
+    let reference = policy("保留期限：7天");
+    for meta in [
+        "scope: [trial]",
+        "scope: ' '",
+        "status: [retired]",
+        "stale_after: [2000-01-01]",
+        "redirect_to: [new.md]",
+        "redirect_to: https://example.invalid/current",
+        "verified: [true]",
+        "generated: 1",
+        "trust_tier: invalid",
+    ] {
+        let other = format!("---\ntype: Note\n{meta}\n---\n\n保留期限：14天");
+        assert!(
+            !flagged(&check(&reference, &other, &["保留期限"])),
+            "{meta}"
+        );
+    }
+}
+
+#[test]
+fn contradictory_trust_flags_cannot_establish_a_verified_reference() {
+    for meta in [
+        "verified: true\ngenerated: true",
+        "verified: true\ntrust_tier: agent_draft",
+        "trust_tier: human_verified\ngenerated: true",
+    ] {
+        let reference = format!("---\ntype: Policy\n{meta}\n---\n\n保留期限：7天");
+        assert!(
+            !flagged(&check(&reference, "保留期限：14天", &["保留期限"])),
+            "{meta}"
+        );
+    }
+    let human = "---\ntype: Policy\ntrust_tier: human_verified\n---\n\n保留期限：7天";
+    assert!(flagged(&check(human, "保留期限：14天", &["保留期限"])));
+}
