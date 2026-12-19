@@ -144,6 +144,8 @@ def chunk_document_body(
     overlap_tokens: int = 32,
 ) -> List[str]:
     """Sentence-aware chunker guaranteeing every chunk has <= `max_tokens` estimated tokens."""
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be positive")
     clean = re.sub(r"[ \t]+", " ", body.replace("\r\n", "\n")).strip()
     if not clean:
         return []
@@ -189,13 +191,12 @@ def chunk_document_body(
             j += 1
 
         chunk_text = " ".join(x[0] for x in buf).strip()
-        # Safety trim in case joining spaces slightly nudges token count
-        if estimate_tokens(chunk_text) > max_tokens and len(buf) > 1:
-            buf.pop()
-            j -= 1
-            chunk_text = " ".join(x[0] for x in buf).strip()
-
-        if chunk_text:
+        # A single whitespace-free word can exceed the limit on its own.
+        # The estimator counts at most one token per character. Slice the
+        # word directly so no artificial spaces appear inside it.
+        if estimate_tokens(chunk_text) > max_tokens:
+            chunks.extend(chunk_text[i:i + max_tokens] for i in range(0, len(chunk_text), max_tokens))
+        elif chunk_text:
             chunks.append(chunk_text)
 
         if j >= n:

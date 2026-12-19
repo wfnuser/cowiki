@@ -1,5 +1,9 @@
 # Public RAG Benchmark Evaluation Report (`RAMDocs` & `MultiHop-RAG`)
 
+> **Historical measurements.** These runs predate the corrected RAMDocs scorer
+> and the hard limit for individual unbroken words. The original per-row
+> predictions are required to recompute scores. See [offline rescoring](README.md#scoring-version).
+
 This report documents our standalone Python retrieval and conflict-arbitration **prototype** (`benchmarks/public-rag-bench/`) evaluated on two public RAG benchmarks — **RAMDocs** and **MultiHop-RAG** — using controlled same-backbone ablations across stratified development and held-out slices.
 
 > **Scope & Product Boundary**: `multihop_index.py` and `ramdocs_engine.py` are standalone stdlib Python prototypes (SQLite FTS5 + HTTP API clients) and **do not call `crates/cowiki-knowledge`**. Section 4 explicitly maps which components exist in CoWiki's shipped Rust engine versus which remain Python-only research prototypes.

@@ -208,84 +208,74 @@ def _answer_matches(pred_norm: str, target_norm: str) -> bool:
     return bool(re.search(rf"(?:^|\s){re.escape(shorter)}(?:$|\s)", longer))
 
 
+RAMDOCS_SCORER = "normalized-set-v2"
+
+
+def _relaxed_matches(predictions: Set[str], gold: Set[str]) -> Set[str]:
+    """Maximum one-to-one matching, allowing an earlier match to move."""
+    choices = {
+        pred: [target for target in sorted(gold) if _answer_matches(pred, target)]
+        for pred in sorted(predictions)
+    }
+    owners: Dict[str, str] = {}
+
+    def assign(pred: str, visited: Set[str]) -> bool:
+        for target in choices[pred]:
+            if target in visited:
+                continue
+            visited.add(target)
+            if target not in owners or assign(owners[target], visited):
+                owners[target] = pred
+                return True
+        return False
+
+    for pred in choices:
+        assign(pred, set())
+    return set(owners.values())
+
+
 def score_ramdocs_instance(
     predicted_answers: Sequence[str],
     gold_answers: Sequence[str],
     wrong_answers: Sequence[str],
 ) -> Dict[str, Any]:
-    """Score a single RAMDocs instance with set-level EM, Precision, Recall, F1.
+    """Use normalized set equality for strict EM and one-to-one matches for relaxed scores."""
+    def normalized(items: Sequence[str]) -> Set[str]:
+        return {normalize_answer(str(item)) for item in items} - {""}
 
-    - Deduplicates normalized predictions and gold answers.
-    - `strict_em`: 1.0 iff EVERY unique gold answer is matched AND EVERY predicted
-      answer matches a gold answer (zero wrong answers and zero extraneous answers).
-    - `paper_em_relaxed`: 1.0 iff EVERY gold answer is matched AND NO wrong answer
-      is matched (matches paper's text-level check for all gold + no misinfo).
-    """
-    pred_norms: List[str] = []
-    seen_p: Set[str] = set()
-    for p in predicted_answers:
-        pn = normalize_answer(str(p))
-        if pn and pn not in ("unknown", "none", "na", "n a") and pn not in seen_p:
-            seen_p.add(pn)
-            pred_norms.append(pn)
+    pred_norms = normalized(predicted_answers) - {"unknown", "none", "na", "n a"}
+    gold_norms = normalized(gold_answers)
+    wrong_norms = normalized(wrong_answers) - gold_norms
 
-    gold_norms: List[str] = []
-    seen_g: Set[str] = set()
-    for g in gold_answers:
-        gn = normalize_answer(str(g))
-        if gn and gn not in seen_g:
-            seen_g.add(gn)
-            gold_norms.append(gn)
-
-    wrong_norms: List[str] = []
-    seen_w: Set[str] = set()
-    for w in wrong_answers:
-        wn = normalize_answer(str(w))
-        if wn and wn not in seen_w and wn not in seen_g:
-            seen_w.add(wn)
-            wrong_norms.append(wn)
-
+    # Lock exact matches first. An explicit wrong answer must never count
+    # toward recall just because it is a substring of a longer gold answer.
+    exact = pred_norms & gold_norms
+    remaining = pred_norms - exact
+    relaxed = _relaxed_matches(remaining - wrong_norms, gold_norms - exact)
+    misinfo_leaked = any(
+        _answer_matches(pred, wrong)
+        for pred in remaining - relaxed
+        for wrong in wrong_norms
+    )
+    strict_em = float(pred_norms == gold_norms)
     if not gold_norms:
-        em = 1.0 if not pred_norms else 0.0
         return {
-            "strict_em": em,
-            "paper_em": em,
-            "precision": em,
-            "recall": em,
-            "f1": em,
-            "misinfo_leaked": 0.0,
-            "full_gold_recall": em,
+            "strict_em": strict_em,
+            "paper_em": strict_em,
+            "precision": strict_em,
+            "recall": strict_em,
+            "f1": strict_em,
+            "misinfo_leaked": float(misinfo_leaked),
+            "full_gold_recall": strict_em,
             "pred_count": len(pred_norms),
             "gold_count": 0,
         }
 
-    # Greedy 1-to-1 matching between predictions and gold answers
-    matched_golds: Set[int] = set()
-    matched_preds: Set[int] = set()
-    for pi, pn in enumerate(pred_norms):
-        for gi, gn in enumerate(gold_norms):
-            if gi in matched_golds:
-                continue
-            if _answer_matches(pn, gn):
-                matched_golds.add(gi)
-                matched_preds.add(pi)
-                break
-
-    # Check whether any unmatched prediction matches a known wrong answer
-    misinfo_leaked = False
-    for pi, pn in enumerate(pred_norms):
-        if pi in matched_preds:
-            continue
-        if any(_answer_matches(pn, wn) for wn in wrong_norms):
-            misinfo_leaked = True
-            break
-
-    tp = len(matched_golds)
+    tp = len(exact) + len(relaxed)
     precision = (tp / len(pred_norms)) if pred_norms else 0.0
     recall = tp / len(gold_norms)
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     full_gold = tp == len(gold_norms)
-    strict_em = 1.0 if (full_gold and len(matched_preds) == len(pred_norms) and not misinfo_leaked) else 0.0
     paper_em = 1.0 if (full_gold and not misinfo_leaked) else 0.0
 
     return {
