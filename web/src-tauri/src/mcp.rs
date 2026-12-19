@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+mod page;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpLaunch {
     pub space_slug: String,
@@ -160,20 +162,7 @@ fn handle_tool_call(
                 .hybrid_search(space_slug, query, &options)
                 .and_then(|bundle| serde_json::to_value(bundle).map_err(|e| e.to_string()))
         }
-        "get_page" => {
-            let path = required_string(&arguments, "path")?;
-            engine.get_page_by_path(space_slug, path).and_then(|page| {
-                let okf_metadata = crate::okf::parse_metadata(&page.body);
-                let mut value = serde_json::to_value(page).map_err(|e| e.to_string())?;
-                if let Some(map) = value.as_object_mut() {
-                    map.insert(
-                        "okfMetadata".to_string(),
-                        serde_json::to_value(okf_metadata).map_err(|e| e.to_string())?,
-                    );
-                }
-                Ok(value)
-            })
-        }
+        "get_page" => page::read(engine, space_slug, &arguments),
         "list_backlinks" => {
             let path = required_string(&arguments, "path")?;
             engine
@@ -224,7 +213,7 @@ fn get_space_context(engine: &LocalEngine, space_slug: &str) -> Result<Value, St
         "guidance": [
             "Search before answering questions about this Space; use hybrid_search for multi-hop budgeted evidence with line citations.",
             "Start from index.md and follow progressive-disclosure links when exploring.",
-            "Read the relevant pages and cite their relative file paths.",
+            "Check citations with get_page using path, start_line and end_line. Read the full page before editing. Cite relative file paths.",
             "Respect OKF v0.3 governance fields (status, stale_after, trust_tier, verified, redirect_to) and demote verified: true to false (trust_tier: agent_draft, generated: true) when an agent edits a human-verified page.",
             "Use standard Markdown links as the portable relationship graph; wikilinks are an extension.",
             "Use validate_okf for read-only conformance, staleness, redirect, and broken-link diagnostics.",
@@ -305,10 +294,15 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_page",
-            "description": "Read one Markdown page and its parsed OKF v0.3 metadata by its path relative to the Space root.",
+            "description": format!("Read a full Markdown page and OKF metadata by relative path, or pass both start_line and end_line to check a hybrid_search citation (1-based, inclusive, up to {} lines and 32 KiB). An excerpt omits body. Read the full page before editing.", page::MAX_LINES),
             "inputSchema": {
                 "type": "object",
-                "properties": {"path": {"type": "string", "minLength": 1}},
+                "properties": {
+                    "path": {"type": "string", "minLength": 1},
+                    "start_line": {"type": "integer", "minimum": 1, "description": "First file line, counting frontmatter."},
+                    "end_line": {"type": "integer", "minimum": 1, "description": "Last file line, inclusive."},
+                    "expected_file_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "With a range, pass a prior fileSha256 to reject changed pages."}
+                },
                 "required": ["path"],
                 "additionalProperties": false
             }
@@ -381,7 +375,7 @@ mod tests {
     use crate::local_engine::LocalEngine;
     use serde_json::json;
 
-    fn setup() -> (tempfile::TempDir, LocalEngine, String) {
+    pub(super) fn setup() -> (tempfile::TempDir, LocalEngine, String) {
         let temp = tempfile::tempdir().unwrap();
         let engine = LocalEngine::open(&temp.path().join("metadata")).unwrap();
         let root = temp.path().join("space");
