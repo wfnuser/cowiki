@@ -338,11 +338,30 @@ impl LocalEngine {
         space_slug: &str,
         change_id: &str,
     ) -> Result<PathBuf, String> {
+        Ok(self.agent_change_space(space_slug, change_id)?.local_path)
+    }
+
+    pub(crate) fn agent_change_space(
+        &self,
+        space_slug: &str,
+        change_id: &str,
+    ) -> Result<super::Space, String> {
         validate_change_id(change_id)?;
-        let space = self.find_space(space_slug)?;
+        let mut space = self.find_space(space_slug)?;
         let repo = Repository::open(&space.local_path).map_err(|error| error.to_string())?;
         ensure_active_change(&repo, change_id)?;
-        self.validate_managed_worktree_path(&space.id, change_id)
+        space.local_path = self.validate_managed_worktree_path(&space.id, change_id)?;
+        let worktree = Repository::open(&space.local_path).map_err(|error| error.to_string())?;
+        let common_dir =
+            |repo: &Repository| repo.commondir().canonicalize().map_err(|e| e.to_string());
+        if !worktree.is_worktree()
+            || common_dir(&worktree)? != common_dir(&repo)?
+            || worktree.head().map_err(|e| e.to_string())?.name()
+                != Some(branch_ref(change_id).as_str())
+        {
+            return Err("Agent Change left its managed Git worktree or branch".to_string());
+        }
+        Ok(space)
     }
 
     fn agent_change(&self, space_slug: &str, change_id: &str) -> Result<AgentChange, String> {

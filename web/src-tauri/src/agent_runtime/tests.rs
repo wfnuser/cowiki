@@ -1281,6 +1281,44 @@ fn flag<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn sidebar_mcp_follows_the_background_session() {
+    let mut harness = Harness::new("normal");
+    let metadata = harness.engine.metadata_dir();
+    harness.runtime = AgentRuntime::new(
+        harness.engine.clone(),
+        harness.gate.clone(),
+        SessionStore::new(metadata),
+        Arc::new(Collector(Mutex::new(Vec::new()))),
+        harness.launcher.clone(),
+        Some(super::provider::McpLaunch {
+            command: "cowiki".into(),
+            args: vec![
+                "--mcp".into(),
+                "--metadata-dir".into(),
+                metadata.to_string_lossy().into_owned(),
+            ],
+        }),
+    );
+    let change = harness
+        .engine
+        .create_agent_change(&harness.space, "Research")
+        .unwrap();
+    let id = harness.create(AgentKind::Claude, AgentMode::Background, Some(&change.id));
+    harness.runtime.send(&id, "inspect").unwrap();
+    harness.wait(&id, "the answer", |snapshot| {
+        snapshot.status == AgentStatus::Idle && assistant_text(snapshot).contains("(inspect)")
+    });
+    let argv = harness.claude_argv().remove(0);
+    let config: Value = serde_json::from_str(flag(&argv, "--mcp-config").unwrap()).unwrap();
+    let args: Vec<String> =
+        serde_json::from_value(config["mcpServers"]["cowiki"]["args"].clone()).unwrap();
+    let launch = crate::mcp::parse_launch_args(args).unwrap().unwrap();
+    assert_eq!(launch.metadata_dir, metadata);
+    assert_eq!(launch.space_slug, harness.space);
+    assert_eq!(launch.change_id.as_deref(), Some(change.id.as_str()));
+}
+
+#[test]
 fn claude_streams_text_and_tools_over_one_process() {
     let harness = Harness::new("normal");
     let id = harness.create(AgentKind::Claude, AgentMode::Live, None);

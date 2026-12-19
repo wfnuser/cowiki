@@ -17,11 +17,38 @@ Agent ──stdio──> CoWiki desktop executable ──> local SQLite index
 SQLite accelerates retrieval and can be rebuilt from the files. MCP does not
 own writes, Git history, or review state.
 
+## Which files are visible?
+
+All seven tools read the same working directory as the Agent. Call
+`get_space_context` first and check that `root` matches the directory you
+intend to use. The returned `space.localPath` points to the same directory.
+
+| `mode` | `changeId` | Visible Markdown | Derived index |
+| --- | --- | --- | --- |
+| `live` | `null` | Current Draft, including uncommitted edits | Shared desktop SQLite index |
+| `background` | Agent Change UUID | The Draft snapshot at dispatch plus edits in this Change | Private in-memory SQLite index per MCP process |
+
+For example, if a person revises `policy.md` after dispatch, a Background
+Agent still reads the captured version. When the Agent edits its copy,
+subsequent searches, backlinks, and diagnostics see the worktree edit.
+Live retrieval sees the person's revision until a merge changes the Draft.
+
+Background MCP opens the Space registry read-only. Its first indexed query
+builds the private index using local embeddings, even when a remote embedding
+provider is configured for the Draft. The process reuses the index between
+calls and releases it on exit. Starting MCP skips desktop repository
+preparation, including branch changes and OKF migrations.
+
+The server resolves the Change under the selected Space and checks the active
+Change, managed directory, repository and branch before every tool call.
+An unavailable or closed Change produces a tool error. Stop using that session
+and reopen the intended task before reading more evidence.
+
 ## Read-only tools
 
 | Tool | Purpose |
 | --- | --- |
-| `get_space_context` | Return the selected Space root and OKF context (`0.1` / `0.2` / `0.3`). |
+| `get_space_context` | Return the selected Space root, mode, Change ID and OKF context (`0.1` / `0.2` / `0.3`). |
 | `search_pages` | Search indexed titles and Markdown bodies with OKF v0.3 governance filtering and redirect resolution. |
 | `hybrid_search` | Run budgeted section-level BM25 retrieval with hub-dampened 1-hop/2-hop link-graph expansion and line-range citations. |
 | `get_page` | Read a page and its parsed OKF v0.3 metadata by its Space-relative path. |
@@ -66,6 +93,10 @@ desktop executable over stdio:
 ```bash
 web/src-tauri/target/debug/cowiki-desktop --mcp --space <local-space-slug>
 ```
+
+The command above uses the Current Draft. To inspect an active Background
+task, append `--change <agent-change-uuid>`. The desktop supplies this ID
+automatically. The server resolves the worktree from local metadata.
 
 For an installed app, the binary is
 `CoWiki.app/Contents/MacOS/cowiki-desktop`. The executable resolves the Space

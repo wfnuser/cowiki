@@ -826,7 +826,8 @@ impl AgentRuntime {
             },
             instructions: format!("{SPACE_PROTOCOL} {}", terminal_mode.prompt()),
             mcp: self.inner.mcp.clone().map(|mut mcp| {
-                mcp.args.extend(["--space".to_string(), slug.clone()]);
+                mcp.args
+                    .extend(crate::mcp::scope_args(&slug, change_id.as_deref()));
                 mcp
             }),
             model: model.clone(),

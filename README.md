@@ -101,10 +101,11 @@ npm run desktop:dev
 Create a Space with an empty local folder, or import an existing folder of
 Markdown files. The desktop app runs as a complete standalone workspace.
 
-Agents launched by the app receive CoWiki's read-only local MCP for retrieval
-and edit the Space's Markdown files directly. The
+Agents with [local MCP](docs/mcp.md) access search and read the same files
+they edit. Live sessions use the Current Draft. Background sessions use
+their own Agent Change worktree and private search index. The
 [`cowiki-space` skill](skills/cowiki-space/SKILL.md) defines the same contract
-for external Agents; local work never requires a CoWiki account, API key, or
+for external Agents. Local work never requires a CoWiki account, API key, or
 backend.
 
 Before launch, the Agent panel checks the selected local CLI using the login
