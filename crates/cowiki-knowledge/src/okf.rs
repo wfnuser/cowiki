@@ -245,10 +245,24 @@ pub fn apply_agent_edit_trust_reset(
         .unwrap_or_else(|| fallback_title.to_string());
     set_if_missing_or_blank(&mut mapping, "title", Value::String(heading_title));
 
-    let mut merged_sources = source_references(&mapping);
+    let mut merged_sources = Vec::new();
+    for existing in source_references(&mapping) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty()
+            && !merged_sources
+                .iter()
+                .any(|seen: &String| same_source_reference(seen, trimmed))
+        {
+            merged_sources.push(trimmed.to_string());
+        }
+    }
     for source in added_sources {
         let trimmed = source.trim();
-        if !trimmed.is_empty() && !merged_sources.iter().any(|existing| existing == trimmed) {
+        if !trimmed.is_empty()
+            && !merged_sources
+                .iter()
+                .any(|existing| same_source_reference(existing, trimmed))
+        {
             merged_sources.push(trimmed.to_string());
         }
     }
@@ -302,6 +316,14 @@ fn yaml_to_bool(value: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+fn same_source_reference(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (local_source_path(left), local_source_path(right)),
+            (Some(a), Some(b)) if a == b
+        )
 }
 
 fn source_references(mapping: &Mapping) -> Vec<String> {
@@ -2583,6 +2605,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated, include_str!("../tests/fixtures/agent-sources.md"));
+    }
+
+    #[test]
+    fn agent_edit_trust_reset_deduplicates_equivalent_local_source_paths() {
+        let page = "---\ntype: Note\ntitle: Delivery\nsources:\n  - sources/policy.md\n  - policy.md\n  - https://example.org/spec\nverified: true\ntrust_tier: human_verified\n---\n\n# Delivery\n";
+        let updated = apply_agent_edit_trust_reset(
+            page,
+            "Delivery",
+            &[
+                ".cowiki/sources/policy.md".into(),
+                "sources/other.md".into(),
+                ".cowiki/sources/other.md".into(),
+                "https://example.org/spec".into(),
+            ],
+            Some("2026-12-19"),
+        )
+        .unwrap();
+        let meta = parse_metadata(&updated);
+        assert_eq!(
+            meta.sources,
+            vec![
+                "sources/policy.md".to_string(),
+                "https://example.org/spec".to_string(),
+                "sources/other.md".to_string(),
+            ]
+        );
     }
 
     #[test]
