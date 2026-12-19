@@ -72,6 +72,39 @@ For an installed app, the binary is
 through CoWiki's local metadata directory. This interface is an implementation
 detail for local Agent integration, not a general-purpose CLI.
 
+## Check which terms appear in the evidence
+
+When a question has a specific subject and fact to check, pass them separately
+in `evidence_terms`. For example, to check whether a meeting room offers drinks,
+send these arguments to `hybrid_search`.
+
+```json
+{"query":"会议室", "evidence_terms":["会议室","饮料"]}
+```
+
+Search still uses only `query`. The optional `evidenceCoverage` field examines
+`evidence[].text` after filtering, ranking and token budgeting. It does not
+search extra pages, count metadata or change which passages are returned.
+Omitting the argument keeps the original response shape.
+
+| `evidenceCoverage.status` | What to do |
+| --- | --- |
+| `no_evidence` | No passage was returned. Check the query, filters or budget. |
+| `missing_terms` | Check `missingTerms`. Try synonyms or read the source before answering. |
+| `split_across_passages` | All terms appear, but in separate passages. Verify the relationship between them. |
+| `same_passage` | Read the passages in `jointEvidenceIndices` and check the claim in context. |
+
+Each entry in `terms` lists the original trimmed term and its zero-based
+`evidenceIndices`. Use the corresponding `evidence[i].citation` when citing
+the text. A booking page and an unrelated café menu could give a split match.
+Even “会议室不提供饮料” contains both terms while explicitly denying availability.
+If the passages leave the fact unresolved, say what information is missing.
+
+Supply 1–8 distinct, non-blank strings of up to 80 Unicode characters each.
+Matching trims the terms, ignores ASCII case, respects ASCII identifier
+boundaries and avoids matching part of a decimal number. Han phrases can
+match inside unsegmented text. Internal whitespace is literal.
+
 ## Cloud MCP
 
 A future remote MCP may expose authenticated shared-Space capabilities, but it
