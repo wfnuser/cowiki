@@ -83,7 +83,17 @@ export function filterTasks(items: TaskItem[], scope: TaskScope, me: string | nu
 // code examples when both reading and replacing the fields.
 const ASSIGNMENT = /(\x60+).*?\1|(^|[ \t])\[(assignee|assigned-by)::[ \t]*@([a-z0-9][a-z0-9_-]{0,38})\](?=[ \t]|$)/gi;
 const TASK_ID = /<!-- cowiki-task:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}) -->/i;
-const ISSUE = /\[[^\]\r\n]+\]\((https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\/issues\/[1-9]\d*)\)/i;
+const ISSUE = /(\x60+).*?\1|\[([^[\]\r\n]+)\]\((https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\/issues\/[1-9]\d*)\)/gi;
+
+function issueLink(text: string) {
+  for (const match of text.matchAll(ISSUE)) {
+    if (match[1] || text[match.index - 1] === '!' || text[match.index - 1] === '\\') continue;
+    const [, , label, url] = match;
+    const title = text.slice(0, match.index) + (/^#\d+$/.test(label) ? '' : label) + text.slice(match.index + match[0].length);
+    return { title, issueUrl: url };
+  }
+  return { title: text, issueUrl: null };
+}
 
 function assignmentFields(source: string) {
   let assignee: string | null = null;
@@ -161,18 +171,17 @@ export function parseTaskLine(line: string): Omit<TaskItem, 'path' | 'line' | 'j
   const priority = PRIORITIES.find(([, emoji]) => rest.includes(emoji))?.[0]
     ?? (logseqPriority ? LOGSEQ_PRIORITIES[logseqPriority] : null);
   const { taskId, assignee, assignedBy, body } = assignmentFields(rest);
-  const issue = ISSUE.exec(body);
-  const title = body.replace(TASK_ID, '').replace(ISSUE, '');
+  const { title, issueUrl } = issueLink(body.replace(TASK_ID, ''));
   const tags = [...title.matchAll(TAG)].map((match) => match[2]);
   const text = stripMetadata(syntax === 'logseq' ? title.replace(/\[#[ABC]\]\s*/, '') : title)
-    || (issue ? '#' + issue[1].split('/').pop() : '');
+    || (issueUrl ? '#' + issueUrl.split('/').pop() : '');
   if (!text && syntax === 'checkbox' && status === 'todo') return null;
   return {
     raw: line,
     taskId,
     assignee,
     assignedBy,
-    issueUrl: issue?.[1] ?? null,
+    issueUrl,
     text,
     status,
     syntax,
@@ -500,8 +509,7 @@ export function tabBoard(
   };
 }
 
-/** First assignment adds a stable identity; plain tasks need no migration. */
+/** A pasted copy can share a portable ID. Always disambiguate the UI row. */
 export function taskKey(task: Pick<TaskItem, 'path' | 'line' | 'raw' | 'taskId'>): string {
-  if (task.taskId) return task.taskId;
-  return `${task.path}\u0000${task.line}\u0000${task.raw}`;
+  return JSON.stringify([task.path, task.line, task.taskId ?? task.raw]);
 }

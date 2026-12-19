@@ -95,10 +95,23 @@ ever rewrite that one line.
 | `📅 2026-11-24` · `⏳` · `🛫` · `✅` | Due, scheduled, start, done date (Obsidian Tasks). |
 | `🔺 ⏫ 🔼 🔽 ⏬` | Priority, highest to lowest. |
 | `[due:: 2026-11-24]`, `(scheduled:: …)` | Dataview inline fields. |
+| `[assignee:: @bob]` · `[assigned-by:: @alice]` | One current owner and the person who assigned the task. Plain mentions do not assign. |
 | Logseq markers | See above. |
 
 A task in a journal page without dates belongs to that day, so an unfinished
 item from yesterday's plan is overdue today.
+
+### Sharing tasks
+
+```markdown
+- [ ] Review draft [#42](https://github.com/org/repo/issues/42) [assignee:: @bob] [assigned-by:: @alice]
+```
+
+1. In the desktop Tasks view, open **Team**. Set your handle for this Space on this device, or choose **Load from GitHub** to look up your login and collaborators with an authenticated `gh` CLI and a github.com `origin`. Linked CoWiki Spaces can suggest Cloud members. Manual handles work offline and are not proof of identity or permission.
+2. Use the person button on a task or while adding one. Assignment edits the source line. The first assignment adds a portable `<!-- cowiki-task:UUID -->` marker. Keep it on edits; omit it when copying a task to start another.
+3. Share the file through the normal Git or Space review/sync flow. A local save does not publish a note, invite someone or send a notification. After sync, refresh Tasks and select **My tasks** or **Assigned by me** to see open work across dates. Completing and reassigning work the same way.
+
+An agent can link an existing issue with an ordinary Markdown link on the task line. The first canonical github.com issue link is a shortcut in Tasks; status and ownership remain in the note. CoWiki does not create, close, or synchronize issues.
 
 ## Flashcards
 

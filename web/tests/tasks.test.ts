@@ -29,6 +29,19 @@ test('only explicit assignment fields count, not mentions, code or labels', () =
   }
 });
 
+test('issue links keep meaningful labels; literal examples and non-issue links stay text', () => {
+  const link = '[the PDF crash](https://github.com/org/repo/issues/42)';
+  assert.equal(parseTaskLine('- [ ] Fix ' + link)?.text, 'Fix the PDF crash');
+  assert.equal(parseTaskLine('- [ ] Example `' + link + '`')?.issueUrl, null);
+  assert.equal(parseTaskLine('- [ ] Example [ref](https://github.com/org/repo/pull/42)')?.issueUrl, null);
+});
+
+test('duplicated task IDs never alias two drag targets', () => {
+  const line = newTaskLine('Agenda', null, 'bob', 'alice');
+  const items = extractTasks('Plan.md', line + '\n' + line);
+  assert.notEqual(tasks.taskKey(items[0]), tasks.taskKey(items[1]));
+});
+
 test('assign, delegate, finish and clear preserve one ID, Logseq, CRLF and the linked issue', () => {
   const item = (md: string) => extractTasks('Plan.md', md)[0];
   const source = '# Plan\r\n  - TODO [#A] Report [#14](https://github.com/org/team/issues/14)\r\n    DEADLINE: <2026-11-24 Tue>\r\n';
@@ -45,7 +58,7 @@ test('assign, delegate, finish and clear preserve one ID, Logseq, CRLF and the l
   assert.equal(item(delegated).assignee, 'pat');
   assert.equal(item(delegated).assignedBy, 'bob');
   assert.equal(item(delegated).taskId, first.taskId);
-  assert.equal(tasks.taskKey(item(delegated)), tasks.taskKey(first));
+  assert.equal(tasks.taskKey(item(delegated)), tasks.taskKey(item(moved)));
   const done = applyTaskStatus(delegated, item(delegated), 'done', '2026-11-24');
   assert.equal(item(done).assignee, 'pat');
   assert.equal(item(done).assignedBy, 'bob');
