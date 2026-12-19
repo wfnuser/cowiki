@@ -248,19 +248,29 @@ impl<'a> Query<'a> {
             .map_err(|e| e.to_string())
     }
 
-    pub(super) fn units(&self, db: &Connection, space: &str) -> Result<Vec<String>, String> {
+    pub(super) fn units(
+        &self,
+        db: &Connection,
+        space: &str,
+        scope: Option<&str>,
+        skip_retired: bool,
+    ) -> Result<Vec<String>, String> {
         let mut stmt = db
             .prepare(
                 "SELECT u.unit_id FROM han_fts CROSS JOIN knowledge_units u ON u.id = han_fts.rowid
              WHERE han_fts MATCH ?1 AND u.space_id=?2
+               AND (?3 IS NULL OR u.scope IN ('default', ?3))
+               AND (NOT ?4 OR u.status != 'retired')
              ORDER BY bm25(han_fts,3.0,2.5,1.0),u.unit_id LIMIT 64",
             )
             .map_err(|e| e.to_string())?;
         let mut find = |expr: &str| {
-            stmt.query_map(params![expr, space], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
+            stmt.query_map(params![expr, space, scope, skip_retired], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
         };
         let exact = find(&self.exact)?;
         if !exact.is_empty() || self.term.chars().count() < 4 {

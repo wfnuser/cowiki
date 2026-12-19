@@ -264,3 +264,44 @@ fn offline_chinese_retrieval_corpus() {
         assert!(false_positives <= usize::from(aliases));
     }
 }
+
+#[test]
+fn excluded_exact_matches_do_not_hide_an_eligible_chinese_answer() {
+    let question = "如何报销机票";
+    for (meta, scope) in [
+        ("status: retired", None),
+        ("scope: overseas", Some("domestic")),
+    ] {
+        let excluded = format!("---\ntype: Note\n{meta}\n---\n\n# 如何报销机票\n\n旧流程。");
+        let (dir, db) = fixture(&[
+            ("excluded.md", &excluded),
+            ("answer.md", "# 差旅指引\n\n国内机票报销请提交行程单。"),
+        ]);
+        let mut options = HybridSearchOptions {
+            max_hops: Some(0),
+            use_vector: Some(false),
+            scope_filter: scope.map(str::to_owned),
+            ..Default::default()
+        };
+        let result = hybrid_search(&db, "s", dir.path(), question, &options).unwrap();
+        assert_eq!(
+            result
+                .evidence
+                .iter()
+                .map(|e| e.page_path.as_str())
+                .collect::<Vec<_>>(),
+            ["answer.md"],
+            "{meta}"
+        );
+        options.scope_filter = None;
+        options.exclude_retired = Some(false);
+        let visible = hybrid_search(&db, "s", dir.path(), question, &options).unwrap();
+        assert!(
+            visible
+                .evidence
+                .iter()
+                .any(|e| e.page_path == "excluded.md"),
+            "{meta}"
+        );
+    }
+}

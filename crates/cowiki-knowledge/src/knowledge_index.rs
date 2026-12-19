@@ -1217,6 +1217,11 @@ pub fn hybrid_search_with_embedder(
     // 1. Lexical BM25 candidate ranks over knowledge_units_fts.
     let mut lexical_ranks: HashMap<String, usize> = HashMap::new();
     if use_lexical {
+        // For Han questions, excluded exact matches must neither consume the
+        // seed budget nor prevent a fallback to informative character pairs.
+        // Keep the existing non-Han candidate and diagnostic behavior.
+        let han_scope = han.as_ref().and(scope_filter);
+        let skip_retired = han.is_some() && use_governance && exclude_retired;
         let or_query = fts_or_query(query);
         if !or_query.is_empty() {
             let mut seed_stmt = connection
@@ -1226,12 +1231,17 @@ pub fn hybrid_search_with_embedder(
                      FROM knowledge_units_fts
                      JOIN knowledge_units AS u ON u.id = knowledge_units_fts.rowid
                      WHERE knowledge_units_fts MATCH ?1 AND u.space_id = ?2
+                       AND (?3 IS NULL OR u.scope IN ('default', ?3))
+                       AND (NOT ?4 OR u.status != 'retired')
                      ORDER BY rank_score ASC, u.unit_id ASC
                      LIMIT 64",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = seed_stmt
-                .query_map(params![or_query, space_id], |row| row.get::<_, String>(0))
+                .query_map(
+                    params![or_query, space_id, han_scope, skip_retired],
+                    |row| row.get::<_, String>(0),
+                )
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
@@ -1240,7 +1250,7 @@ pub fn hybrid_search_with_embedder(
             }
         }
         if let Some(han) = &han {
-            for uid in han.units(connection, space_id)? {
+            for uid in han.units(connection, space_id, han_scope, skip_retired)? {
                 if lexical_ranks.len() >= 64 {
                     break;
                 }
