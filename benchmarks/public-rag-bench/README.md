@@ -4,7 +4,23 @@ Standalone, stdlib-only Python benchmark harness and **research prototype** eval
 
 > **Note**: This harness is a standalone Python prototype (`multihop_index.py`, `ramdocs_engine.py`) and does **not** invoke CoWiki's shipped Rust engine (`crates/cowiki-knowledge`). See **[`RESULTS.md`](RESULTS.md)** for the full methodology, shipped-vs-prototype feature mapping, chunk-size histogram, negative ablations, and limitations.
 
-## Headline Controlled Same-Backbone Results
+## Scoring version
+
+New RAMDocs summaries use `normalized-set-v2`. Strict EM requires equality of the
+normalized answer sets. Exact known-wrong predictions count as leakage even
+when they are substrings of gold answers. Relaxed scores reserve exact matches
+first and then use maximum one-to-one matching for the remaining candidates.
+
+The checked-in tables and JSON summaries predate this correction. Treat the
+RAMDocs numbers as historical until the original predictions are rescored.
+The ignored per-method JSONL dumps contain the answers required for offline
+rescoring. Aggregated JSON alone cannot recover them.
+
+```bash
+python3 -B scripts/rescore_ramdocs.py results/runs/ramdocs_ramdocs_med300_baseline_standard_rag_qwen-plus.jsonl
+```
+
+## Historical controlled results
 
 ### 1. RAMDocs (`qwen-plus`, `api_errors = 0`, all `300/300` rows complete)
 

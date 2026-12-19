@@ -18,7 +18,7 @@ sys.path.insert(0, str(BENCH_ROOT / "src"))
 
 from cowiki_bench.datasets import load_ramdocs, load_slice_indices
 from cowiki_bench.llm_client import OpenAICompatibleClient, PersistentApiCache, load_secret_from_env_or_file
-from cowiki_bench.metrics import aggregate_ramdocs_scores, score_ramdocs_instance
+from cowiki_bench.metrics import RAMDOCS_SCORER, aggregate_ramdocs_scores, score_ramdocs_instance
 from cowiki_bench.ramdocs_engine import (
     cluster_near_duplicate_docs,
     solve_ramdocs_cowiki_arbiter,
@@ -176,6 +176,7 @@ def main() -> None:
 
     summary = {
         "benchmark": "RAMDocs",
+        "scorer": RAMDOCS_SCORER,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "slice": slice_label,
         "model": args.model,

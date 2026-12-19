@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -27,6 +30,58 @@ class TestBenchHarness(unittest.TestCase):
         self.assertGreaterEqual(len(chunks), 3)
         for ch in chunks:
             self.assertLessEqual(estimate_tokens(ch), 256)
+
+    def test_unbroken_words_fit_without_losing_text(self) -> None:
+        for text in ("界" * 300, "abc" * 500, "https://example.org/" + "ab12" * 700):
+            chunks = chunk_document_body(text, max_tokens=256)
+            self.assertEqual("".join(chunks), text)
+            self.assertTrue(all(estimate_tokens(chunk) <= 256 for chunk in chunks))
+        mixed = chunk_document_body("intro " + "例" * 27 + " tail", max_tokens=4, overlap_tokens=0)
+        self.assertEqual("".join(mixed), "intro" + "例" * 27 + "tail")
+        self.assertTrue(all(estimate_tokens(chunk) <= 4 for chunk in mixed))
+        with self.assertRaises(ValueError):
+            chunk_document_body("anything", max_tokens=0)
+
+    def test_exact_wrong_answer_cannot_be_consumed_as_a_partial_gold(self) -> None:
+        bad = score_ramdocs_instance(["York"], ["New York"], ["York"])
+        for key in ("strict_em", "paper_em", "precision", "recall", "f1"):
+            self.assertEqual(bad[key], 0.0)
+        self.assertEqual(bad["misinfo_leaked"], 1.0)
+        good = score_ramdocs_instance(["New York", "NEW YORK"], ["New York"], ["York"])
+        self.assertEqual(good["strict_em"], 1.0)
+        self.assertEqual(good["misinfo_leaked"], 0.0)
+        empty = score_ramdocs_instance(["York"], [], ["York"])
+        self.assertEqual(empty["misinfo_leaked"], 1.0)
+
+    def test_strict_and_relaxed_scores_are_order_independent(self) -> None:
+        for gold in (["John Smith", "John Doe"], ["John Doe", "John Smith"]):
+            for pred in (["John", "John Smith"], ["John Smith", "John"]):
+                score = score_ramdocs_instance(pred, gold, [])
+                self.assertEqual(score["strict_em"], 0.0)
+                self.assertEqual(score["paper_em"], 1.0)
+                self.assertEqual(score["f1"], 1.0)
+        # Both predictions are partial. One can match either gold, the other only one.
+        for pred in (["North", "Harbor"], ["Harbor", "North"]):
+            score = score_ramdocs_instance(pred, ["North Harbor", "North Beach"], [])
+            self.assertEqual(score["f1"], 1.0)
+            self.assertEqual(score["strict_em"], 0.0)
+
+    def test_offline_rescore_ignores_old_scores_and_rejects_failed_or_duplicate_rows(self) -> None:
+        row = {
+            "idx": 7, "predicted_answers": ["York"], "gold_answers": ["New York"],
+            "wrong_answers": ["York"], "score": {"strict_em": 1.0},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "predictions.jsonl"
+            command = [sys.executable, "-B", str(BENCH_ROOT / "scripts/rescore_ramdocs.py"), str(path)]
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            report = json.loads(subprocess.check_output(command, text=True))
+            self.assertEqual(report["scorer"], "normalized-set-v2")
+            self.assertEqual(report["EM_strict"], 0.0)
+            self.assertEqual(report["MisinfoLeakRate"], 1.0)
+            for invalid in ([], [row, row], [dict(row, error="timeout")]):
+                path.write_text("\n".join(map(json.dumps, invalid)), encoding="utf-8")
+                self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
     def test_date_extraction(self) -> None:
         q = "After the TechCrunch report on October 7, 2023, and the subsequent article on Oct 30, 2023 or 2023-11-05"
