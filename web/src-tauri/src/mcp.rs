@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+mod coverage;
+
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +103,7 @@ fn handle_tool_call(
         }
         "hybrid_search" => {
             let query = required_string(&arguments, "query")?;
+            let terms = coverage::parse(&arguments)?;
             let options = crate::local_engine::HybridSearchOptions {
                 token_budget: arguments
                     .get("token_budget")
@@ -158,7 +161,7 @@ fn handle_tool_call(
             };
             engine
                 .hybrid_search(space_slug, query, &options)
-                .and_then(|bundle| serde_json::to_value(bundle).map_err(|e| e.to_string()))
+                .and_then(|bundle| coverage::response(bundle, &terms))
         }
         "get_page" => {
             let path = required_string(&arguments, "path")?;
@@ -223,6 +226,7 @@ fn get_space_context(engine: &LocalEngine, space_slug: &str) -> Result<Value, St
         "markdownIsSourceOfTruth": true,
         "guidance": [
             "Search before answering questions about this Space; use hybrid_search for multi-hop budgeted evidence with line citations.",
+            "For factual questions, pass evidence_terms to hybrid_search to spot missing terms or terms spread across passages. Read the cited lines to verify the claim, including any negation.",
             "Start from index.md and follow progressive-disclosure links when exploring.",
             "Read the relevant pages and cite their relative file paths.",
             "Respect OKF v0.3 governance fields (status, stale_after, trust_tier, verified, redirect_to) and demote verified: true to false (trust_tier: agent_draft, generated: true) when an agent edits a human-verified page.",
@@ -286,6 +290,12 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1},
+                    "evidence_terms": {
+                        "type": "array",
+                        "description": "Optional literal terms to check in returned evidence text after ranking and budgeting. evidenceCoverage reports missing terms and zero-based evidence indices. Co-occurrence alone cannot establish a fact.",
+                        "minItems": 1, "maxItems": coverage::MAX_TERMS, "uniqueItems": true,
+                        "items": {"type": "string", "minLength": 1, "maxLength": coverage::MAX_CHARS}
+                    },
                     "token_budget": {"type": "integer", "minimum": 64, "maximum": 16000, "default": 1200},
                     "max_hops": {"type": "integer", "minimum": 0, "maximum": 2, "default": 2},
                     "seed_top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 6},
@@ -596,6 +606,72 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn mcp_coverage_checks_only_returned_text_without_changing_the_search() {
+        let (temp, engine, slug) = setup();
+        let root = temp.path().join("space");
+        std::fs::write(
+            root.join("room.md"),
+            "---\ntype: Note\ntitle: Venue\naliases: [饮料]\n---\n\n# Booking\n\n请预约会议室。",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("old.md"),
+            "---\ntype: Note\ntitle: Old\nstatus: retired\n---\n\n# Booking\n\n会议室提供饮料。",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("long.md"),
+            format!("# Booking\n\n会议室提供饮料。 {}", "details ".repeat(160)),
+        )
+        .unwrap();
+        let call = |arguments: serde_json::Value| {
+            super::handle_request(
+                &engine,
+                &slug,
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "hybrid_search", "arguments": arguments}
+                }),
+            )["result"]
+                .clone()
+        };
+        let mut args = json!({"query":"Booking","use_vector":false,"max_hops":0,"token_budget":64});
+        let original = call(args.clone());
+        assert!(original["structuredContent"]
+            .get("evidenceCoverage")
+            .is_none());
+        args["evidence_terms"] = json!(["会议室", "饮料"]);
+        let checked = call(args.clone());
+        assert_eq!(checked["isError"], false, "{checked}");
+        let data = &checked["structuredContent"];
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                checked["content"][0]["text"].as_str().unwrap()
+            )
+            .unwrap(),
+            *data
+        );
+        assert_eq!(data["evidence"], original["structuredContent"]["evidence"]);
+        assert_eq!(
+            data["tokensUsed"],
+            original["structuredContent"]["tokensUsed"]
+        );
+        assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(data["evidence"][0]["pagePath"], "room.md");
+        assert_eq!(data["evidenceCoverage"]["missingTerms"], json!(["饮料"]));
+        args["token_budget"] = json!(1200);
+        let expanded = call(args.clone());
+        let data = &expanded["structuredContent"];
+        assert_eq!(data["evidenceCoverage"]["status"], "same_passage");
+        let index = data["evidenceCoverage"]["jointEvidenceIndices"][0]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(data["evidence"][index]["pagePath"], "long.md");
+        args["evidence_terms"] = json!([""]);
+        assert_eq!(call(args)["isError"], true);
     }
 
     #[test]
