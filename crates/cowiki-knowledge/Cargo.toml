@@ -22,3 +22,7 @@ sha2 = "0.10"
 tempfile = "3"
 time = { version = "=0.3.44", features = ["formatting"] }
 walkdir = "2"
+
+[[example]]
+name = "field_conflicts"
+test = true
