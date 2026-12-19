@@ -29,34 +29,42 @@ where
     if !arguments.iter().any(|argument| argument == "--mcp") {
         return Ok(None);
     }
-    // A misspelled or joined scope flag must not silently launch Live mode.
-    if arguments.iter().any(|arg| {
-        arg.starts_with("--")
-            && !matches!(
-                arg.as_str(),
-                "--mcp" | "--space" | "--change" | "--metadata-dir"
-            )
-    }) {
-        return Err("Expected --mcp --space <slug> [--change <id>] [--metadata-dir <path>]".into());
-    }
-    let value_after = |flag: &str| -> Result<Option<String>, String> {
-        let mut positions = arguments.iter().enumerate().filter(|(_, arg)| *arg == flag);
-        let Some((index, _)) = positions.next() else {
-            return Ok(None);
+    // Accept either process argv (with executable) or the agent launcher's
+    // flag list. Consume every argument so a misspelled -change or a stray
+    // change ID cannot silently switch a background request to Live.
+    let mut args = arguments.into_iter().peekable();
+    args.next_if(|arg| !arg.starts_with('-'));
+    let mut mode_seen = false;
+    let mut space_slug = None;
+    let mut change_id = None;
+    let mut metadata_dir = None;
+    while let Some(flag) = args.next() {
+        let slot = match flag.as_str() {
+            "--mcp" if !mode_seen => {
+                mode_seen = true;
+                continue;
+            }
+            "--space" => &mut space_slug,
+            "--change" => &mut change_id,
+            "--metadata-dir" => &mut metadata_dir,
+            _ => {
+                return Err(
+                    "Expected --mcp --space <slug> [--change <id>] [--metadata-dir <path>]".into(),
+                )
+            }
         };
-        if positions.next().is_some() {
+        if slot.is_some() {
             return Err(format!("Duplicate MCP argument {flag}"));
         }
-        let value = arguments
-            .get(index + 1)
+        let value = args
+            .next()
             .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
             .ok_or_else(|| format!("Missing value for {flag}"))?;
-        Ok(Some(value.clone()))
-    };
-    let space_slug = value_after("--space")?
+        *slot = Some(value);
+    }
+    let space_slug = space_slug
         .ok_or_else(|| "CoWiki MCP mode requires --space <local-space-slug>".to_string())?;
-    let change_id = value_after("--change")?;
-    let metadata_dir = value_after("--metadata-dir")?
+    let metadata_dir = metadata_dir
         .map(|value| Ok(PathBuf::from(value)))
         .unwrap_or_else(crate::platform::metadata_dir)?;
     Ok(Some(McpLaunch {
@@ -919,6 +927,12 @@ mod tests {
         assert_eq!(parsed.space_slug, "research");
         assert_eq!(parsed.change_id, None);
         for invalid in [
+            vec!["-change", "one"],
+            vec!["change", "one"],
+            vec!["one"],
+            vec!["--mcp"],
+            vec!["--space", "other"],
+            vec!["--change", "one", "two"],
             vec!["--change"],
             vec!["--change=one"],
             vec!["--change", ""],
