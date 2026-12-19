@@ -83,6 +83,8 @@ export const ZH_CN = {
   'Forward': '前进',
   'Collapse sidebar': '收起侧边栏',
   'Expand sidebar': '展开侧边栏',
+  'Enter fullscreen': '进入全屏',
+  'Exit fullscreen': '退出全屏',
   'Show sidebar': '展开侧边栏',
   'New page': '新建页面',
   'New folder': '新建文件夹',
