@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { bundleHtmlFile, type HtmlAssetReader } from '../lib/html-file';
-import { sandboxedHtmlDocument } from '../lib/html-view';
+import { HtmlPreview } from './HtmlPreview';
 import { C, fonts } from '../lib/design';
 
 export function HtmlFileReader({ source, path, readAsset }: { source: string; path: string; readAsset: HtmlAssetReader }) {
@@ -20,7 +20,7 @@ export function HtmlFileReader({ source, path, readAsset }: { source: string; pa
     {error && <p role="alert">{error}</p>}
     {result && result.warnings.length > 0 && <details style={{ padding: '6px 20px', fontSize: 12, color: C.muted, maxHeight: 140, overflow: 'auto', flexShrink: 0 }}><summary>{result.warnings.length} resources could not be loaded</summary>{result.warnings.map(w => <p key={w}>{w}</p>)}</details>}
     {showSource ? <pre style={{ flex: 1, margin: 0, padding: 20, overflow: 'auto', fontFamily: fonts.mono, fontSize: 12 }}>{source}</pre>
-      : result ? <iframe title="Local HTML document" sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={sandboxedHtmlDocument(result.html)} style={{ flex: 1, minHeight: 0, width: '100%', border: 0 }} />
+      : result ? <HtmlPreview title="Local HTML document" source={result.html} />
       : !error && <p role="status" style={{ padding: 20 }}>Loading local HTML resources…</p>}
   </section>;
 }

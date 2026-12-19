@@ -53,6 +53,15 @@ Legend: ✅ supported · 👁 shown, not specially handled · ⏳ planned · ✖
 | Math (`$…$`, `$$…$$`) | ⏳ | Shown as text today. |
 | Mermaid diagrams | ⏳ | Shown as code today. |
 
+### Presenting HTML
+
+Open an HTML file or an HTML code block in the reader. Select the fullscreen
+button in the upper-right corner of the preview. Press **Esc** or select the
+button again to return to the same slide without reloading it. If system
+fullscreen is unavailable, the preview fills the app window.
+
+![HTML preview with the fullscreen button in its upper-right corner](assets/html-fullscreen.png)
+
 ## Obsidian syntax
 
 | Syntax | Status | Notes |

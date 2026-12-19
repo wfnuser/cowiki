@@ -1,8 +1,9 @@
-import { createElement, useMemo, useState, type ComponentPropsWithoutRef } from 'react';
+import { createElement, useState, type ComponentPropsWithoutRef } from 'react';
 import { Code2, Eye } from 'lucide-react';
 import type { Components } from 'react-markdown';
 import { C, fonts } from '../lib/design';
-import { isHtmlCodeLanguage, sandboxedHtmlDocument } from '../lib/html-view';
+import { isHtmlCodeLanguage } from '../lib/html-view';
+import { HtmlPreview } from './HtmlPreview';
 import { HighlightedCode } from './HighlightedCode';
 
 type CodeProps = ComponentPropsWithoutRef<'code'> & {
@@ -15,7 +16,6 @@ type PreProps = ComponentPropsWithoutRef<'pre'> & {
 
 export function HtmlView({ source }: { source: string }) {
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
-  const document = useMemo(() => sandboxedHtmlDocument(source), [source]);
   return (
     <section style={{
       margin: '20px 0', overflow: 'hidden', border: `1px solid ${C.line}`,
@@ -36,13 +36,7 @@ export function HtmlView({ source }: { source: string }) {
         </ModeButton>
       </div>
       {mode === 'preview' ? (
-        <iframe
-          title="Sandboxed HTML preview"
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          srcDoc={document}
-          style={{ width: '100%', height: 440, display: 'block', border: 0, background: C.panel }}
-        />
+        <HtmlPreview title="Sandboxed HTML preview" source={source} height={440} />
       ) : (
         <pre style={{
           maxHeight: 440, margin: 0, padding: 18, overflow: 'auto',

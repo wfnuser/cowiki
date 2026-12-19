@@ -32,7 +32,12 @@ export function sandboxedHtmlDocument(source: string): string {
   const inner = `<!doctype html><html><head>${POLICY_META}<style>
     :root { color-scheme: light dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
     body { margin: 0; padding: 24px; }
-  </style></head><body>${source}</body></html>`;
+  </style><script>
+    // Escape does not bubble across frame boundaries. Never forward other keystrokes.
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape') parent.postMessage('cowiki:html:escape', '*');
+    }, true);
+  </script></head><body>${source}</body></html>`;
   const escaped = inner.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return `<!doctype html>
 <html>
@@ -43,6 +48,15 @@ ${POLICY_META}
   iframe { display: block; width: 100%; height: 100%; border: 0; }
 </style>
 </head>
-<body><iframe title="HTML content" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${escaped}"></iframe></body>
+<body><iframe title="HTML content" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${escaped}"></iframe>
+<script>
+  const content = document.querySelector('iframe');
+  window.addEventListener('message', event => {
+    if (event.source === parent && event.data === 'cowiki:html:focus') content.focus();
+    if (event.source === content.contentWindow && event.data === 'cowiki:html:escape') {
+      parent.postMessage('cowiki:html:escape', '*');
+    }
+  });
+</script></body>
 </html>`;
 }
