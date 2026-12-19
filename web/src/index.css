@@ -347,6 +347,14 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
 /* An editor laid out by its page (PageEditor, Journals): as tall as its text. */
 .doc-editor .cm-editor { height: auto; }
 .doc-editor .cm-editor .cm-scroller { overflow: visible; }
+/* CodeMirror mounts its baseTheme (1.2px solid black) as head.firstChild; keep
+   the cursor coloured from --color-text in our unlayered stylesheet too so dark
+   mode never falls back to a black caret regardless of style-mod order. */
+.cm-editor .cm-cursor,
+.cm-editor .cm-dropCursor {
+  border-left-width: 1.5px;
+  border-left-color: var(--color-text);
+}
 
 /* Click to edit (DESIGN_SYSTEM.md, "Editing"): reading text shows a text caret. */
 .page-reader-editable { cursor: text; }
@@ -694,6 +702,7 @@ button.view-row:hover { background: var(--color-bg-hover); }
    wins over the @theme defaults. */
 html.dark {
   color-scheme: dark;
+  caret-color: var(--color-text);
 
   --color-bg: #1c1b19;
   --color-panel: #222120;

@@ -352,4 +352,6 @@ test('the editor caret follows the theme so dark mode still shows it', () => {
   const theme = sourceOf('components/editor/theme.ts');
   assert.match(theme, /'\.cm-cursor, \.cm-dropCursor': \{\s*borderLeftColor: C\.ink,/);
   assert.doesNotMatch(theme, /borderLeft(?:Color)?: '?#[0-9a-f]{3,8}/i);
+  assert.match(css, /\.cm-editor \.cm-cursor,\s*\.cm-editor \.cm-dropCursor \{\s*border-left-width: 1\.5px;\s*border-left-color: var\(--color-text\);/);
+  assert.match(css, /html\.dark \{[\s\S]*?caret-color: var\(--color-text\);/);
 });
