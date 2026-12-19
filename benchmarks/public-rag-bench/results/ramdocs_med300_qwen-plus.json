@@ -1,0 +1,63 @@
+{
+  "benchmark": "RAMDocs",
+  "generated_at_utc": "2026-11-30T09:35:23.763389+00:00",
+  "slice": "ramdocs_med300",
+  "model": "qwen-plus",
+  "reference_targets": {
+    "paper_llama33_70b_standard_rag_em": 0.326,
+    "paper_llama33_70b_madam_rag_em": 0.344
+  },
+  "api_stats": {
+    "api_calls": 0,
+    "cache_hits": 1759,
+    "prompt_tokens": 1995130,
+    "completion_tokens": 436048
+  },
+  "methods": {
+    "baseline_standard_rag": {
+      "n": 300,
+      "EM_strict": 0.4067,
+      "EM_paper": 0.45,
+      "Precision": 0.8251,
+      "Recall": 0.7594,
+      "F1": 0.7601,
+      "MisinfoLeakRate": 0.18,
+      "FullGoldRecallRate": 0.56,
+      "avg_prompt_tokens": 996.8,
+      "avg_completion_tokens": 15.9,
+      "avg_llm_calls": 1.0,
+      "api_errors": 0,
+      "wall_time_sec": 0.03
+    },
+    "cowiki_compiled_arbiter_v4": {
+      "n": 300,
+      "EM_strict": 0.5967,
+      "EM_paper": 0.63,
+      "Precision": 0.8547,
+      "Recall": 0.825,
+      "F1": 0.8254,
+      "MisinfoLeakRate": 0.09,
+      "FullGoldRecallRate": 0.6767,
+      "avg_prompt_tokens": 2568.0,
+      "avg_completion_tokens": 639.8,
+      "avg_llm_calls": 2.0,
+      "api_errors": 0,
+      "wall_time_sec": 0.22
+    },
+    "cowiki_compiled_arbiter_v5": {
+      "n": 300,
+      "EM_strict": 0.4733,
+      "EM_paper": 0.4933,
+      "Precision": 0.8655,
+      "Recall": 0.7767,
+      "F1": 0.7957,
+      "MisinfoLeakRate": 0.1033,
+      "FullGoldRecallRate": 0.5567,
+      "avg_prompt_tokens": 3085.7,
+      "avg_completion_tokens": 797.8,
+      "avg_llm_calls": 2.86,
+      "api_errors": 0,
+      "wall_time_sec": 0.3
+    }
+  }
+}

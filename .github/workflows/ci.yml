@@ -94,3 +94,14 @@ jobs:
         run: cargo test --manifest-path benchmarks/retrieval-bench/Cargo.toml --locked
       - name: Run standalone retrieval & governance benchmark gate
         run: cargo run --manifest-path benchmarks/retrieval-bench/Cargo.toml --release --locked -- --scale-pages 100,500 --queries-per-thread 20 --out /tmp/cowiki-retrieval-bench.json
+
+  public-rag-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run offline public-rag-bench unit tests
+        working-directory: benchmarks/public-rag-bench
+        run: python3 -B -m unittest discover -s tests -v
