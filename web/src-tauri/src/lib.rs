@@ -10,6 +10,7 @@ mod obsidian;
 mod personal;
 mod platform;
 mod quiet_command;
+mod task_members;
 mod terminal;
 mod web_source;
 
@@ -133,6 +134,15 @@ fn local_write_space_config(
 ) -> Result<(), String> {
     let _mutation = engine.lock_mutations()?;
     engine.write_space_config(&space_slug, &config)
+}
+
+#[tauri::command(async)]
+fn local_github_task_members(
+    engine: State<'_, LocalEngine>,
+    space_slug: String,
+) -> Result<task_members::TaskMembers, String> {
+    let space = engine.find_space(&space_slug)?;
+    task_members::discover(&space.local_path)
 }
 
 #[tauri::command(async)]
@@ -736,6 +746,7 @@ pub fn run() {
             local_read_space_config,
             local_write_space_config,
             local_list_task_sources,
+            local_github_task_members,
             local_list_card_sources,
             local_read_card_reviews,
             local_write_card_reviews,

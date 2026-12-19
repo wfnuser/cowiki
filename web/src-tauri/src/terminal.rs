@@ -1146,7 +1146,7 @@ fn prepare_probe_command(command: &mut Command) {
         .stderr(Stdio::piped());
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     mut command: Command,
     timeout: Duration,
     timeout_error: String,

@@ -365,6 +365,11 @@ export function listTaskSources(spaceSlug: string): Promise<TaskSource[]> {
   return invoke('local_list_task_sources', { spaceSlug });
 }
 
+/** Explicit opt-in only: this contacts github.com using the local gh session. */
+export function listGitHubTaskMembers(spaceSlug: string): Promise<{ viewer: string; members: string[] }> {
+  return invoke('local_github_task_members', { spaceSlug });
+}
+
 export interface AssetBytes {
   path: string;
   mime: string;
