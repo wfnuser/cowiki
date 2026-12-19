@@ -227,6 +227,7 @@ fn get_space_context(engine: &LocalEngine, space_slug: &str) -> Result<Value, St
             "Read the relevant pages and cite their relative file paths.",
             "Respect OKF v0.3 governance fields (status, stale_after, trust_tier, verified, redirect_to) and demote verified: true to false (trust_tier: agent_draft, generated: true) when an agent edits a human-verified page.",
             "Use standard Markdown links as the portable relationship graph; wikilinks are an extension.",
+            "Preserve [assignee:: @name], [assigned-by:: @name] and cowiki-task IDs. Link an existing issue on the task line with ordinary Markdown only when requested; do not change the issue.",
             "Use validate_okf for read-only conformance, staleness, redirect, and broken-link diagnostics.",
             "The index is derived; Markdown files are the source of truth."
         ]

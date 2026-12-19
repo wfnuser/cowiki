@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as tasks from '../src/lib/tasks.ts';
 
 import {
   applyTaskStatus,
@@ -14,6 +15,75 @@ import {
   toggledTaskLine,
   weekBoard,
 } from '../src/lib/tasks.ts';
+
+test('only explicit assignment fields count, not mentions, code or labels', () => {
+  const task = parseTaskLine('- [ ] Ask @lee [assignee:: @Alice-2] [assigned-by:: @Pat] [due:: 2026-11-24]');
+  assert.equal(task?.assignee, 'alice-2');
+  assert.equal(task?.assignedBy, 'pat');
+  assert.equal(task?.text, 'Ask @lee');
+  assert.equal(task?.due, '2026-11-24');
+  for (const text of ['Ping @bob', 'Try `[assignee:: @bob]`', 'See [assignee:: @bob](a.md)', 'Bad [assignee:: @bad name]']) {
+    const plain = parseTaskLine('- [ ] ' + text);
+    assert.equal(plain?.assignee, null);
+    assert.equal(plain?.text, text);
+  }
+});
+
+test('issue links keep meaningful labels; literal examples and non-issue links stay text', () => {
+  const link = '[the PDF crash](https://github.com/org/repo/issues/42)';
+  assert.equal(parseTaskLine('- [ ] Fix ' + link)?.text, 'Fix the PDF crash');
+  assert.equal(parseTaskLine('- [ ] Example `' + link + '`')?.issueUrl, null);
+  assert.equal(parseTaskLine('- [ ] Example [ref](https://github.com/org/repo/pull/42)')?.issueUrl, null);
+});
+
+test('duplicated task IDs never alias two drag targets', () => {
+  const line = newTaskLine('Agenda', null, 'bob', 'alice');
+  const items = extractTasks('Plan.md', line + '\n' + line);
+  assert.notEqual(tasks.taskKey(items[0]), tasks.taskKey(items[1]));
+});
+
+test('assign, delegate, finish and clear preserve one ID, Logseq, CRLF and the linked issue', () => {
+  const item = (md: string) => extractTasks('Plan.md', md)[0];
+  const source = '# Plan\r\n  - TODO [#A] Report [#14](https://github.com/org/team/issues/14)\r\n    DEADLINE: <2026-11-24 Tue>\r\n';
+  const assigned = tasks.applyTaskAssignment(source, item(source), '@BOB', 'alice');
+  const first = item(assigned);
+  assert.equal(first.assignee, 'bob');
+  assert.equal(first.assignedBy, 'alice');
+  assert.match(first.taskId!, /^[\da-f-]{36}$/);
+  assert.equal(first.text, 'Report');
+  assert.equal(first.issueUrl, 'https://github.com/org/team/issues/14');
+  assert.equal(first.due, '2026-11-24');
+  const moved = '\r\n' + assigned;
+  const delegated = tasks.applyTaskAssignment(moved, first, 'pat', 'bob');
+  assert.equal(item(delegated).assignee, 'pat');
+  assert.equal(item(delegated).assignedBy, 'bob');
+  assert.equal(item(delegated).taskId, first.taskId);
+  assert.equal(tasks.taskKey(item(delegated)), tasks.taskKey(item(moved)));
+  const done = applyTaskStatus(delegated, item(delegated), 'done', '2026-11-24');
+  assert.equal(item(done).assignee, 'pat');
+  assert.equal(item(done).assignedBy, 'bob');
+  const cleared = tasks.applyTaskAssignment(done, item(done), null, 'pat');
+  assert.equal(item(cleared).taskId, first.taskId);
+  assert.equal(item(cleared).assignee, null);
+  assert.equal(item(cleared).assignedBy, null);
+  assert.ok(cleared.startsWith('\r\n# Plan\r\n  - DONE [#A] Report [#14](https://github.com/org/team/issues/14) '));
+  assert.ok(cleared.endsWith('\r\n    DEADLINE: <2026-11-24 Tue>\r\n'));
+  assert.throws(() => tasks.applyTaskAssignment(done, first, 'kim', 'alice'), /changed/);
+  assert.throws(() => tasks.applyTaskAssignment(source, item(source), 'invalid\n- [ ] line', 'sam'));
+});
+
+test('new assignments and the four filters work without a date or network', () => {
+  const line = newTaskLine('Follow up', null, 'Alice', 'BOB');
+  assert.match(line, /^- \[ \] Follow up \[assignee:: @alice\] \[assigned-by:: @bob\]/);
+  const all = extractTasks('note.md', line + '\n- [ ] Reply [assignee:: @bob]\n- [ ] Public');
+  assert.deepEqual(tasks.filterTasks(all, 'mine', 'ALICE').map(t => t.text), ['Follow up']);
+  assert.deepEqual(tasks.filterTasks(all, 'sent', 'bob').map(t => t.text), ['Follow up']);
+  assert.deepEqual(tasks.filterTasks(all, 'mine', 'bob').map(t => t.text), ['Reply']);
+  assert.deepEqual(tasks.filterTasks(all, 'unassigned', null).map(t => t.text), ['Public']);
+  assert.deepEqual(tasks.filterTasks(all, 'sent', null), []);
+  assert.equal(tasks.filterTasks(all, 'team', null).length, 3);
+  assert.equal(parseTaskLine('- [ ] Review [#5](https://github.com.evil/a/b/issues/5)')?.issueUrl, null);
+});
 
 test('parses checkbox tasks with Obsidian Tasks metadata', () => {
   const task = parseTaskLine('- [ ] Write proposal ⏫ 📅 2026-10-30 ⏳ 2026-10-29 #course #dsaa');

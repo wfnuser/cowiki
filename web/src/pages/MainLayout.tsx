@@ -131,7 +131,7 @@ import { ensureDatePage } from '@/lib/date-page';
 import { BUILTIN_PLUGINS } from '@/plugins/builtins';
 import { createPluginHost, createSpaceActivationTracker, type PluginHostOptions, type PluginSnapshot } from '@/plugins/host';
 import { createSpacePageAdapter, PluginUnavailableError } from '@/plugins/space-pages';
-import { applyTaskStatus, applyTaskToggle, insertTaskLine, type BoardStatus, type TaskItem } from '@/lib/tasks';
+import { applyTaskAssignment, applyTaskStatus, applyTaskToggle, insertTaskLine, type BoardStatus, type TaskItem } from '@/lib/tasks';
 import { flattenPages, parseWikilink, resolveWikilinkPath } from '@/lib/wikilinks';
 import { obsidianToReaderMarkdown, renderedLineOffset } from '@/lib/obsidian-markdown';
 import { pageFileName } from '@/lib/page-names';
@@ -1230,23 +1230,20 @@ export function MainLayout() {
     }
   };
 
-  const toggleTaskInPage = async (task: TaskItem) => {
+  const editTaskInPage = async (task: TaskItem, edit: (body: string) => string) => {
     const ws = activeWorkspace;
     if (!ws) return;
     const conceptId = conceptIdFromPath(task.path);
     const page = await getPage(conceptId, userBranch, ws.slug, 'wiki');
-    const updated = applyTaskToggle(page.body, task, dateKey(new Date()));
+    const updated = edit(page.body);
     await writePage(conceptId, updated, userBranch, ws.slug, 'wiki', page.body);
   };
 
-  const setTaskStatusInPage = async (task: TaskItem, status: BoardStatus) => {
-    const ws = activeWorkspace;
-    if (!ws) return;
-    const conceptId = conceptIdFromPath(task.path);
-    const page = await getPage(conceptId, userBranch, ws.slug, 'wiki');
-    const updated = applyTaskStatus(page.body, task, status, dateKey(new Date()));
-    await writePage(conceptId, updated, userBranch, ws.slug, 'wiki', page.body);
-  };
+  const toggleTaskInPage = (task: TaskItem) =>
+    editTaskInPage(task, body => applyTaskToggle(body, task, dateKey(new Date())));
+
+  const setTaskStatusInPage = (task: TaskItem, status: BoardStatus) =>
+    editTaskInPage(task, body => applyTaskStatus(body, task, status, dateKey(new Date())));
 
   /** Today's journal entry in the active Space, created from its template when missing. */
   const ensureTodayEntry = async (ws: Workspace) => {
@@ -2167,6 +2164,11 @@ export function MainLayout() {
               ) : activeView?.kind === 'tasks' && activeWorkspace ? (
                 <div className="scroll-pane" style={{ position: 'absolute', inset: 0, padding: '36px 56px 56px' }}>
                   <TasksView
+                    key={`${activeWorkspace.id}:${auth?.id ?? 'local'}`}
+                    identityKey={`cowiki.tasks.me.${activeWorkspace.id}.${auth?.id ?? 'local'}`}
+                    directory={commentStore?.scope === 'cloud' ? commentStore : undefined}
+                    onAssignTask={(task, assignee, actor) =>
+                      editTaskInPage(task, body => applyTaskAssignment(body, task, assignee, actor))}
                     workspaceSlug={activeWorkspace.slug}
                     journal={activeFeatures.journal}
                     onOpenPage={(path, line) => {
