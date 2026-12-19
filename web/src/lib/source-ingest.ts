@@ -62,6 +62,7 @@ export function sourceOrganizationTask(sources: SourceItem[]): string {
   return [
     'Organize the newly imported OKF Source files below into durable knowledge.',
     'Read each Source, update the appropriate Concepts and indexes, and do not modify the Source files.',
+    'Inspect cowiki_extraction metadata when present. Preserve extraction caveats and do not invent content missing from the original extraction.',
     'Preserve provenance in every knowledge page you create or update with portable frontmatter in this exact form:',
     'sources:',
     '  - .cowiki/sources/<source-file>.md',
@@ -74,7 +75,7 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
-export function fileIngestResult(outcomes: IngestFileOutcome[]): FileIngestResult {
+export function fileIngestResult(outcomes: IngestFileOutcome[], t: Translate = englishTranslate): FileIngestResult {
   const failed = outcomes.filter((outcome) => outcome.error);
   if (failed.length === 0) {
     return { remainingFiles: [], error: '', shouldClose: true };
@@ -82,9 +83,21 @@ export function fileIngestResult(outcomes: IngestFileOutcome[]): FileIngestResul
 
   return {
     remainingFiles: failed.map((outcome) => outcome.sourcePath),
-    error: `${failed.length} of ${outcomes.length} file(s) failed: ${failed
-      .map((outcome) => `${fileName(outcome.sourcePath)} (${outcome.error})`)
-      .join(', ')}`,
+    error: t('{failed} of {total} files failed. {details}', {
+      failed: failed.length,
+      total: outcomes.length,
+      details: failed.map((outcome) => `${fileName(outcome.sourcePath)} (${outcome.error})`).join(', '),
+    }),
     shouldClose: false,
   };
+}
+
+/** Successful imports can still need human review; they must not enter the retry list. */
+export function fileIngestWarnings(outcomes: IngestFileOutcome[], t: Translate = englishTranslate): string[] {
+  return outcomes.flatMap((outcome) => {
+    const report = outcome.extraction;
+    if (!outcome.source || !report || report.status === 'pass' || report.status === 'fail') return [];
+    const label = report.status === 'fallback' ? t('Imported with a fallback') : t('Review extraction');
+    return [`${fileName(outcome.sourcePath)} — ${label}: ${report.diagnostics.join(' ')}`];
+  });
 }

@@ -451,6 +451,11 @@ export const ZH_CN = {
   'Auto checkpoint': '自动快照',
 
   // Add Source dialog
+  'Use installed local tools for images, scanned PDFs and legacy Word files. Requires Tesseract, Poppler or antiword.': '使用已安装的本地工具提取图片、扫描版 PDF 和旧版 Word 文件中的文字。需安装 Tesseract、Poppler 或 antiword。',
+  'Review extracted content before organizing': '整理前请核对提取内容',
+  'Imported with a fallback': '已使用备用方式导入',
+  'Review extraction': '请核对提取结果',
+  '{failed} of {total} files failed. {details}': '共 {total} 个文件，{failed} 个导入失败。{details}',
   'Add Source to': '添加来源到',
   'One source imported': '已导入 1 个来源',
   '{count} sources imported': '已导入 {count} 个来源',
