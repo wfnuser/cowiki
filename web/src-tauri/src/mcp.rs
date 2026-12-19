@@ -565,6 +565,38 @@ mod tests {
     }
 
     #[test]
+    fn mcp_search_finds_han_phrases_and_cites_the_original_lines() {
+        let (temp, engine, slug) = setup();
+        std::fs::write(
+            temp.path().join("space/guide.md"),
+            "# 入驻流程\n\n## 申请材料\n新商家必须提交营业执照才能开通店铺。\n",
+        )
+        .unwrap();
+        let call = |name: &str, arguments: serde_json::Value| {
+            let response = super::handle_request(
+                &engine,
+                &slug,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}
+                }),
+            );
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            response["result"]["structuredContent"].clone()
+        };
+        let pages = call("search_pages", json!({"query":"营业执照"}));
+        assert_eq!(pages["results"][0]["path"], "guide.md");
+        let hybrid = call(
+            "hybrid_search",
+            json!({"query":"营业执照", "use_vector":false}),
+        );
+        let hit = &hybrid["evidence"][0];
+        assert_eq!(hit["pagePath"], "guide.md");
+        assert_eq!(hit["citation"], "guide.md#L3-L4");
+        assert!(hit["text"].as_str().unwrap().contains("提交营业执照"));
+    }
+
+    #[test]
     fn mcp_reports_broken_links_from_refreshed_markdown() {
         let (temp, engine, slug) = setup();
         let response = super::handle_request(

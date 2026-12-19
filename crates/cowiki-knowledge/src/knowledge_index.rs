@@ -141,6 +141,8 @@ const CREATE_SCHEMA: &str = "CREATE TABLE knowledge_index_metadata (
         PRIMARY KEY (model, content_sha256)
     );";
 
+mod han;
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SearchHit {
     pub slug: String,
@@ -275,7 +277,7 @@ pub fn initialize(connection: &mut Connection) -> Result<(), String> {
         .ok();
     let healthy = version == Some(SCHEMA_VERSION) && schema_is_structurally_healthy(connection);
     if healthy {
-        return Ok(());
+        return han::ensure(connection);
     }
     reset_schema(connection)
 }
@@ -370,7 +372,7 @@ pub fn repair_if_corrupt(connection: &mut Connection) -> Result<(), String> {
             )
             .is_ok();
     if units_ok {
-        Ok(())
+        han::repair_if_corrupt(connection)
     } else {
         reset_schema(connection)
     }
@@ -405,6 +407,7 @@ fn reset_schema(connection: &mut Connection) -> Result<(), String> {
             [SCHEMA_VERSION],
         )
         .map_err(|error| format!("cannot version the local search index: {error}"))?;
+    han::install(&transaction)?;
     transaction
         .commit()
         .map_err(|error| format!("cannot initialize local search index: {error}"))
@@ -859,6 +862,7 @@ fn index_file_in(
                         .map_err(|e| e.to_string())?;
                 }
             }
+            han::flush(connection)?;
         }
     }
     Ok(())
@@ -879,6 +883,14 @@ pub fn search(
     let title_needle = format!("%{}%", query.trim().to_lowercase());
 
     let mut raw_rows = run_page_fts(connection, space_id, &and_query, &title_needle, fetch_limit)?;
+    if let Some(han) = han::Query::new(query) {
+        let mut seen: HashSet<String> = raw_rows.iter().map(|row| row.path.clone()).collect();
+        raw_rows.extend(
+            han.pages(connection, space_id, fetch_limit)?
+                .into_iter()
+                .filter(|row| seen.insert(row.path.clone())),
+        );
+    }
     if raw_rows.is_empty() {
         let or_query = fts_or_query(query);
         if !or_query.is_empty() && or_query != and_query {
@@ -889,7 +901,11 @@ pub fn search(
         return Ok(Vec::new());
     }
 
-    let page_gov = load_page_governance(connection, space_id)?;
+    let page_gov = if raw_rows.iter().any(|row| row.redirect_to.is_some()) {
+        load_page_governance(connection, space_id)?
+    } else {
+        HashMap::new()
+    };
     let today = okf::utc_today_iso();
     let mut best_by_path: HashMap<String, (f64, SearchHit)> = HashMap::new();
 
@@ -1196,9 +1212,16 @@ pub fn hybrid_search_with_embedder(
     let query_terms = extract_query_terms(query);
     let query_lower = query.trim().to_lowercase();
 
+    let han = use_lexical.then(|| han::Query::new(query)).flatten();
+
     // 1. Lexical BM25 candidate ranks over knowledge_units_fts.
     let mut lexical_ranks: HashMap<String, usize> = HashMap::new();
     if use_lexical {
+        // For Han questions, excluded exact matches must neither consume the
+        // seed budget nor prevent a fallback to informative character pairs.
+        // Keep the existing non-Han candidate and diagnostic behavior.
+        let han_scope = han.as_ref().and(scope_filter);
+        let skip_retired = han.is_some() && use_governance && exclude_retired;
         let or_query = fts_or_query(query);
         if !or_query.is_empty() {
             let mut seed_stmt = connection
@@ -1208,17 +1231,31 @@ pub fn hybrid_search_with_embedder(
                      FROM knowledge_units_fts
                      JOIN knowledge_units AS u ON u.id = knowledge_units_fts.rowid
                      WHERE knowledge_units_fts MATCH ?1 AND u.space_id = ?2
+                       AND (?3 IS NULL OR u.scope IN ('default', ?3))
+                       AND (NOT ?4 OR u.status != 'retired')
                      ORDER BY rank_score ASC, u.unit_id ASC
                      LIMIT 64",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = seed_stmt
-                .query_map(params![or_query, space_id], |row| row.get::<_, String>(0))
+                .query_map(
+                    params![or_query, space_id, han_scope, skip_retired],
+                    |row| row.get::<_, String>(0),
+                )
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             for (idx, uid) in rows.into_iter().enumerate() {
                 lexical_ranks.insert(uid, idx + 1);
+            }
+        }
+        if let Some(han) = &han {
+            for uid in han.units(connection, space_id, han_scope, skip_retired)? {
+                if lexical_ranks.len() >= 64 {
+                    break;
+                }
+                let rank = lexical_ranks.len() + 1;
+                lexical_ranks.entry(uid).or_insert(rank);
             }
         }
     }
@@ -1325,6 +1362,12 @@ pub fn hybrid_search_with_embedder(
 
         let haystack =
             format!("{} {} {}", unit.page_title, unit.section_heading, unit.body).to_lowercase();
+        if lex_rank.is_none()
+            && model_name == embeddings::LOCAL_EMBEDDING_MODEL
+            && han.as_ref().is_some_and(|q| !q.supported(&haystack))
+        {
+            continue;
+        }
         let coverage = query_term_coverage(&query_terms, &haystack);
         raw_score += 0.05 * coverage;
         if !query_terms.is_empty() && (coverage - 1.0).abs() < f64::EPSILON {
