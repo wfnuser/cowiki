@@ -1821,10 +1821,8 @@ pub fn hybrid_search_with_scorer(
             .map(|(sc, uid, _, _)| (uid.clone(), *sc))
             .collect();
 
-        // Read total indexed unit count in O(1); per-term document frequencies are
-        // looked up lazily from `knowledge_units_fts_vocab` only for tokens appearing
-        // in the top seed units (avoiding any full-Space scan).
-        let total_units = count_indexed_units(connection)?;
+        // Use the Space index for the denominator of both the DF cutoff and IDF.
+        let total_units = count_indexed_units(connection, space_id)?;
         let query_term_set: HashSet<String> = query_terms.iter().cloned().collect();
 
         for bridge_hop in 1..=max_bridge_hops {
@@ -1832,6 +1830,7 @@ pub fn hybrid_search_with_scorer(
             let seed_units = load_units_by_ids(connection, space_id, &seed_uids)?;
             let bridge_terms = extract_salient_bridge_terms(
                 connection,
+                space_id,
                 &hop_seeds,
                 &seed_units,
                 &query_term_set,
@@ -2206,21 +2205,24 @@ struct SalientBridgeTerm {
     rank_score: f64,
 }
 
-fn count_indexed_units(connection: &Connection) -> Result<usize, String> {
+fn count_indexed_units(connection: &Connection, space_id: &str) -> Result<usize, String> {
     connection
-        .query_row("SELECT COUNT(*) FROM knowledge_units", [], |row| {
-            row.get::<_, i64>(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM knowledge_units WHERE space_id = ?1",
+            [space_id],
+            |row| row.get::<_, i64>(0),
+        )
         .map(|n| n.max(0) as usize)
         .map_err(|e| e.to_string())
 }
 
-/// Look up FTS5 document frequencies (`doc` count) from `knowledge_units_fts_vocab`
-/// strictly for the candidate tokens extracted from top seed units.
-/// Uses the exact same `unicode61` tokenization as `MATCH` in O(|candidates| * log |vocab|).
-fn load_fts_vocab_term_df(
+/// The shared FTS5 vocabulary gives an upper bound. A term occurring in
+/// fewer than two units globally cannot bridge two units in this Space.
+fn load_bridge_term_df(
     connection: &Connection,
+    space_id: &str,
     candidate_terms: &HashSet<String>,
+    max_df: usize,
 ) -> Result<HashMap<String, usize>, String> {
     let mut df: HashMap<String, usize> = HashMap::with_capacity(candidate_terms.len());
     if candidate_terms.is_empty() {
@@ -2240,9 +2242,42 @@ fn load_fts_vocab_term_df(
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (term, doc_count) = row.map_err(|e| e.to_string())?;
-            if doc_count > 0 {
+            if doc_count >= 2 {
                 df.insert(term, doc_count as usize);
             }
+        }
+    }
+    // Two indexed range probes preserve the batched vocabulary fast path
+    // for a single Space without scanning every unit for other Space IDs.
+    let shared: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_units WHERE space_id < ?1)
+             OR EXISTS(SELECT 1 FROM knowledge_units WHERE space_id > ?1)",
+            [space_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if shared {
+        // MATCH emits a unit once, even with repeated occurrences. Stop as
+        // soon as a term exceeds the cutoff. Keep max_df + 1 as a sentinel
+        // because a compound phrase uses the minimum DF of its terms.
+        let mut count = connection
+            .prepare(
+                "SELECT COUNT(*) FROM (
+                    SELECT 1 FROM knowledge_units_fts
+                    CROSS JOIN knowledge_units u ON u.id = knowledge_units_fts.rowid
+                    WHERE knowledge_units_fts MATCH ?1 AND u.space_id = ?2
+                    LIMIT ?3
+                )",
+            )
+            .map_err(|e| e.to_string())?;
+        for (term, frequency) in &mut df {
+            *frequency = count
+                .query_row(
+                    params![format!("\"{term}\""), space_id, (max_df + 1) as i64],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(df)
@@ -2344,6 +2379,7 @@ struct SeedSentence {
 
 fn extract_salient_bridge_terms(
     connection: &Connection,
+    space_id: &str,
     seeds: &[(String, f64)],
     seed_units: &HashMap<String, StoredUnit>,
     query_terms: &HashSet<String>,
@@ -2399,8 +2435,8 @@ fn extract_salient_bridge_terms(
         return Ok(Vec::new());
     }
 
-    // Pass 2: O(|seed_vocab| * log |corpus_vocab|) lookup via FTS5 `fts5vocab`.
-    let term_df = load_fts_vocab_term_df(connection, &vocab_queries)?;
+    // Pass 2: compute Space-local frequencies for the seed vocabulary.
+    let term_df = load_bridge_term_df(connection, space_id, &vocab_queries, max_df)?;
     let mut best_by_term: HashMap<String, SalientBridgeTerm> = HashMap::new();
 
     for SeedSentence {
@@ -4029,6 +4065,71 @@ mod tests {
             .evidence
             .iter()
             .any(|item| item.page_path == "beta.md" && item.section_heading == "Rotation Cadence"));
+    }
+
+    #[test]
+    fn lexical_bridge_frequencies_are_local_to_the_requested_space() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut db = open_memory_db();
+        std::fs::write(
+            a.path().join("start.md"),
+            "# Gateway\n\nSigning uses QuasarVerifier.",
+        )
+        .unwrap();
+        std::fs::write(
+            a.path().join("end.md"),
+            "# Rotation\n\nQuasarVerifier rotates every 12 hours. QuasarVerifier QuasarVerifier.",
+        )
+        .unwrap();
+        rebuild_space(&mut db, "a", a.path()).unwrap();
+        let reaches_rotation = |db: &Connection| {
+            let result = hybrid_search(
+                db,
+                "a",
+                a.path(),
+                "Signing",
+                &HybridSearchOptions {
+                    use_vector: Some(false),
+                    use_lexical_bridge: Some(true),
+                    max_bridge_hops: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            result
+                .evidence
+                .iter()
+                .any(|item| item.page_path == "end.md")
+        };
+        assert!(reaches_rotation(&db));
+
+        // A common term in another Space must not suppress A's only bridge.
+        for i in 0..6 {
+            std::fs::write(
+                b.path().join(format!("{i}.md")),
+                "# Other\n\nQuasarVerifier",
+            )
+            .unwrap();
+        }
+        rebuild_space(&mut db, "b", b.path()).unwrap();
+        assert!(reaches_rotation(&db));
+
+        // Conversely, adding unrelated units in B must not dilute a term
+        // present in every unit of A below A's frequency cutoff.
+        for i in 0..6 {
+            std::fs::write(b.path().join(format!("{i}.md")), "# Other\n\nUnrelated.").unwrap();
+        }
+        for i in 0..2 {
+            std::fs::write(
+                a.path().join(format!("extra{i}.md")),
+                "# Extra\n\nQuasarVerifier.",
+            )
+            .unwrap();
+        }
+        rebuild_space(&mut db, "a", a.path()).unwrap();
+        rebuild_space(&mut db, "b", b.path()).unwrap();
+        assert!(!reaches_rotation(&db));
     }
 
     #[test]
