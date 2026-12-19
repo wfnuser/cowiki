@@ -119,5 +119,6 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
               --title "CoWiki Desktop $GITHUB_REF_NAME" \
-              --notes "The Windows installer is unsigned; SmartScreen may require explicit approval."
+              --notes "Desktop bundles are currently unsigned and unnotarized. On macOS, install via Homebrew with \`brew install --cask --no-quarantine wfnuser/tap/cowiki\` or approve in Privacy & Security; on Windows, SmartScreen may require explicit approval." || \
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1
           gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber

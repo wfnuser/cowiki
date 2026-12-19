@@ -13,7 +13,17 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: CoWiki-macOS-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: CoWiki-macOS-x86_64
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: web
@@ -26,19 +36,19 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: web/src-tauri -> target
       - name: Install dependencies
         run: npm ci
-      - name: Build unsigned x86_64 DMG
-        run: npm run desktop:build -- --target x86_64-apple-darwin --bundles dmg
+      - name: Build unsigned DMG (${{ matrix.target }})
+        run: npm run desktop:build -- --target ${{ matrix.target }} --bundles dmg
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CoWiki-macOS-x86_64
-          path: web/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+          name: ${{ matrix.artifact }}
+          path: web/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 14
 
@@ -49,12 +59,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download DMG artifact
+      - name: Download macOS DMG artifacts
         uses: actions/download-artifact@v4
         with:
-          name: CoWiki-macOS-x86_64
+          pattern: CoWiki-macOS-*
+          merge-multiple: true
           path: release-assets
-      - name: Create release and upload DMG
+      - name: Generate macOS checksums
+        working-directory: release-assets
+        run: |
+          sha256sum *.dmg > SHA256SUMS-macos.txt
+          sha256sum -c SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+      - name: Create release and upload macOS assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -62,5 +79,6 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
               --title "CoWiki Desktop $GITHUB_REF_NAME" \
-              --notes "This DMG is unsigned and unnotarized. macOS Gatekeeper may require explicit approval through Finder or Privacy & Security."
-          gh release upload "$GITHUB_REF_NAME" release-assets/*.dmg --clobber
+              --notes "Desktop bundles are currently unsigned and unnotarized. On macOS, install via Homebrew with \`brew install --cask --no-quarantine wfnuser/tap/cowiki\` or approve in Privacy & Security; on Windows, SmartScreen may require explicit approval." || \
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1
+          gh release upload "$GITHUB_REF_NAME" release-assets/*.dmg release-assets/SHA256SUMS-macos.txt --clobber
