@@ -1,14 +1,23 @@
 use crate::local_engine::LocalEngine;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpLaunch {
     pub space_slug: String,
+    pub change_id: Option<String>,
     pub metadata_dir: PathBuf,
+}
+
+pub(crate) fn scope_args(space_slug: &str, change_id: Option<&str>) -> Vec<String> {
+    let mut args = vec!["--space".to_string(), space_slug.to_string()];
+    if let Some(id) = change_id {
+        args.extend(["--change".to_string(), id.to_string()]);
+    }
+    args
 }
 
 pub fn parse_launch_args<I, S>(arguments: I) -> Result<Option<McpLaunch>, String>
@@ -20,21 +29,47 @@ where
     if !arguments.iter().any(|argument| argument == "--mcp") {
         return Ok(None);
     }
-    let value_after = |flag: &str| {
-        arguments
-            .iter()
-            .position(|argument| argument == flag)
-            .and_then(|index| arguments.get(index + 1))
-            .filter(|value| !value.starts_with("--"))
-            .cloned()
-    };
-    let space_slug = value_after("--space")
+    // Accept either process argv (with executable) or the agent launcher's
+    // flag list. Consume every argument so a misspelled -change or a stray
+    // change ID cannot silently switch a background request to Live.
+    let mut args = arguments.into_iter().peekable();
+    args.next_if(|arg| !arg.starts_with('-'));
+    let mut mode_seen = false;
+    let mut space_slug = None;
+    let mut change_id = None;
+    let mut metadata_dir = None;
+    while let Some(flag) = args.next() {
+        let slot = match flag.as_str() {
+            "--mcp" if !mode_seen => {
+                mode_seen = true;
+                continue;
+            }
+            "--space" => &mut space_slug,
+            "--change" => &mut change_id,
+            "--metadata-dir" => &mut metadata_dir,
+            _ => {
+                return Err(
+                    "Expected --mcp --space <slug> [--change <id>] [--metadata-dir <path>]".into(),
+                )
+            }
+        };
+        if slot.is_some() {
+            return Err(format!("Duplicate MCP argument {flag}"));
+        }
+        let value = args
+            .next()
+            .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
+            .ok_or_else(|| format!("Missing value for {flag}"))?;
+        *slot = Some(value);
+    }
+    let space_slug = space_slug
         .ok_or_else(|| "CoWiki MCP mode requires --space <local-space-slug>".to_string())?;
-    let metadata_dir = value_after("--metadata-dir")
+    let metadata_dir = metadata_dir
         .map(|value| Ok(PathBuf::from(value)))
         .unwrap_or_else(crate::platform::metadata_dir)?;
     Ok(Some(McpLaunch {
         space_slug,
+        change_id,
         metadata_dir,
     }))
 }
@@ -43,11 +78,68 @@ pub fn run_from_process_args() -> Result<bool, String> {
     let Some(launch) = parse_launch_args(std::env::args())? else {
         return Ok(false);
     };
-    run_stdio(&launch.metadata_dir, &launch.space_slug)?;
+    run_stdio(launch)?;
     Ok(true)
 }
 
-pub fn handle_request(engine: &LocalEngine, space_slug: &str, request: Value) -> Value {
+struct McpSession {
+    engine: LocalEngine,
+    space_slug: String,
+    background: Option<BackgroundBinding>,
+}
+
+struct BackgroundBinding {
+    registry: LocalEngine,
+    change_id: String,
+    root: PathBuf,
+}
+
+impl McpSession {
+    fn open(launch: McpLaunch) -> Result<Self, String> {
+        let McpLaunch {
+            space_slug,
+            change_id,
+            metadata_dir,
+        } = launch;
+        let Some(change_id) = change_id else {
+            let engine = LocalEngine::open_mcp_index(&metadata_dir)?;
+            engine.find_space(&space_slug)?;
+            return Ok(Self {
+                engine,
+                space_slug,
+                background: None,
+            });
+        };
+        let registry = LocalEngine::open_mcp_registry(&metadata_dir)?;
+        let space = registry.agent_change_space(&space_slug, &change_id)?;
+        let root = space.local_path.clone();
+        Ok(Self {
+            engine: registry.worktree_index(space)?,
+            space_slug,
+            background: Some(BackgroundBinding {
+                registry,
+                change_id,
+                root,
+            }),
+        })
+    }
+
+    // A provider can outlive its Change. Never serve cached rows or fall
+    // back to the Draft after close, removal or worktree replacement.
+    fn check_binding(&self) -> Result<(), String> {
+        if let Some(binding) = &self.background {
+            let root = binding
+                .registry
+                .agent_change_worktree(&self.space_slug, &binding.change_id)?;
+            if root != binding.root {
+                return Err("Agent Change directory changed. Restart the Agent.".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dispatch_request(session: &McpSession, request: Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request
         .get("method")
@@ -65,18 +157,18 @@ pub fn handle_request(engine: &LocalEngine, space_slug: &str, request: Value) ->
         }),
         "ping" => success(id, json!({})),
         "tools/list" => success(id, json!({"tools": tool_definitions()})),
-        "tools/call" => handle_tool_call(engine, space_slug, id, request.get("params")),
+        "tools/call" => handle_tool_call(session, id, request.get("params")),
         method if method.starts_with("notifications/") => Value::Null,
         _ => rpc_error(id, -32601, format!("method not found: {method}")),
     }
 }
 
-fn handle_tool_call(
-    engine: &LocalEngine,
-    space_slug: &str,
-    id: Value,
-    params: Option<&Value>,
-) -> Value {
+fn handle_tool_call(session: &McpSession, id: Value, params: Option<&Value>) -> Value {
+    if let Err(error) = session.check_binding() {
+        return success(id, tool_result(json!({"error": error}), true));
+    }
+    let engine = &session.engine;
+    let space_slug = &session.space_slug;
     let name = params
         .and_then(|value| value.get("name"))
         .and_then(Value::as_str)
@@ -87,7 +179,7 @@ fn handle_tool_call(
         .unwrap_or_else(|| json!({}));
 
     let result: Result<Value, String> = (|| match name {
-        "get_space_context" => get_space_context(engine, space_slug),
+        "get_space_context" => get_space_context(session),
         "search_pages" => {
             let query = required_string(&arguments, "query")?;
             let limit = arguments
@@ -206,7 +298,9 @@ fn handle_tool_call(
     }
 }
 
-fn get_space_context(engine: &LocalEngine, space_slug: &str) -> Result<Value, String> {
+fn get_space_context(session: &McpSession) -> Result<Value, String> {
+    let engine = &session.engine;
+    let space_slug = &session.space_slug;
     let space = engine.find_space(space_slug)?;
     let stats = engine.index_stats(space_slug)?;
     let declared_okf = crate::okf::declared_version(&space.local_path)?
@@ -215,6 +309,8 @@ fn get_space_context(engine: &LocalEngine, space_slug: &str) -> Result<Value, St
     Ok(json!({
         "space": space,
         "root": root,
+        "mode": if session.background.is_some() { "background" } else { "live" },
+        "changeId": session.background.as_ref().map(|binding| &binding.change_id),
         "okfVersion": declared_okf,
         "supportedOkfVersions": crate::okf::SUPPORTED_OKF_VERSIONS,
         "rootIndex": "index.md",
@@ -263,7 +359,7 @@ fn tool_definitions() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "get_space_context",
-            "description": "Describe the current CoWiki Space and its local knowledge boundary.",
+            "description": "Return the current Space, mode, optional changeId and root used for every tool. Check this root against your working directory before citing evidence.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
@@ -352,9 +448,13 @@ fn tool_definitions() -> Vec<Value> {
     tools
 }
 
-pub fn run_stdio(metadata_dir: &Path, space_slug: &str) -> Result<(), String> {
-    let engine = LocalEngine::open(metadata_dir)?;
-    engine.find_space(space_slug)?;
+pub fn run_stdio(launch: McpLaunch) -> Result<(), String> {
+    let session = McpSession::open(launch)?;
+    if session.background.is_some() {
+        // This subprocess serves exactly one worktree. Its private index
+        // starts cold and must never upload unreviewed edits for embedding.
+        crate::embeddings::force_local_embedder();
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -363,7 +463,7 @@ pub fn run_stdio(metadata_dir: &Path, space_slug: &str) -> Result<(), String> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle_request(&engine, space_slug, request),
+            Ok(request) => dispatch_request(&session, request),
             Err(error) => rpc_error(Value::Null, -32700, format!("parse error: {error}")),
         };
         if response.is_null() {
@@ -376,10 +476,22 @@ pub fn run_stdio(metadata_dir: &Path, space_slug: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Exercise Live tool calls against the same engine as the test fixture.
+#[cfg(test)]
+fn handle_request(engine: &LocalEngine, space_slug: &str, request: Value) -> Value {
+    let session = McpSession {
+        engine: engine.clone(),
+        space_slug: space_slug.to_string(),
+        background: None,
+    };
+    dispatch_request(&session, request)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{McpLaunch, McpSession};
     use crate::local_engine::LocalEngine;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn setup() -> (tempfile::TempDir, LocalEngine, String) {
         let temp = tempfile::tempdir().unwrap();
@@ -394,6 +506,163 @@ mod tests {
         std::fs::write(root.join("sync.md"), "# Sync\n\nReplication notes.").unwrap();
         let space = engine.add_space("Space", "space", &root).unwrap();
         (temp, engine, space.slug)
+    }
+
+    fn launch(engine: &LocalEngine, slug: &str, change_id: Option<&str>) -> McpLaunch {
+        let mut args = vec![
+            "--mcp".to_owned(),
+            "--metadata-dir".to_owned(),
+            engine.metadata_dir().to_string_lossy().into_owned(),
+        ];
+        args.extend(super::scope_args(slug, change_id));
+        super::parse_launch_args(args).unwrap().unwrap()
+    }
+
+    fn call(session: &McpSession, name: &str, arguments: Value) -> Value {
+        let response = super::dispatch_request(
+            session,
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call", "params": { "name":name, "arguments":arguments }
+            }),
+        );
+        response["result"].clone()
+    }
+
+    fn read(session: &McpSession, name: &str, arguments: Value) -> Value {
+        let result = call(session, name, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
+    }
+
+    #[test]
+    fn background_tools_follow_worktree_edits_and_leave_the_draft_index_alone() {
+        let (temp, desktop, slug) = setup();
+        let change = desktop.create_agent_change(&slug, "Research").unwrap();
+        let live = McpSession::open(launch(&desktop, &slug, None)).unwrap();
+        let background = McpSession::open(launch(&desktop, &slug, Some(&change.id))).unwrap();
+
+        std::fs::write(temp.path().join("space/sync.md"), "# Draft\n\nDraftonly.").unwrap();
+        let draft = read(&live, "get_space_context", json!({}));
+        let context = read(&background, "get_space_context", json!({}));
+        assert_eq!(draft["mode"], "live");
+        assert!(draft["changeId"].is_null());
+        assert_eq!(context["mode"], "background");
+        assert_eq!(context["changeId"], change.id);
+        assert_eq!(context["space"]["id"], draft["space"]["id"]);
+        assert_eq!(context["root"], json!(change.worktree_path));
+        assert_eq!(context["space"]["localPath"], context["root"]);
+        assert_ne!(context["root"], draft["root"]);
+
+        // Edit after both indexes are warm, and resolve the fixture's missing link.
+        std::fs::write(change.worktree_path.join("missing.md"), "# Found\n").unwrap();
+        let body = "---\ntype: Note\nsources: absent.md\n---\n\n# 后台\n\nWorktreeonly. [Read](missing.md)";
+        std::fs::write(change.worktree_path.join("sync.md"), body).unwrap();
+        let page = json!({"path":"sync.md"});
+        assert_eq!(read(&background, "get_page", page.clone())["body"], body);
+        assert_eq!(
+            read(&live, "get_page", page)["body"],
+            "# Draft\n\nDraftonly."
+        );
+        let hits = read(&background, "search_pages", json!({"query":"Worktreeonly"}));
+        assert_eq!(hits["results"][0]["path"], "sync.md");
+        let evidence = read(
+            &background,
+            "hybrid_search",
+            json!({"query":"Worktreeonly","max_hops":0}),
+        );
+        assert_eq!(evidence["evidence"][0]["pagePath"], "sync.md");
+        assert!(evidence["evidence"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Worktreeonly"));
+        let backlinks = read(&background, "list_backlinks", json!({"path":"missing.md"}));
+        assert!(backlinks["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["path"] == "sync.md"));
+        assert_eq!(
+            read(&background, "list_broken_links", json!({}))["results"],
+            json!([])
+        );
+        let audit = read(&background, "validate_okf", json!({}));
+        assert_eq!(audit["summaryByCode"]["broken_source"], 1);
+
+        // Check the on-disk rows directly before a Live refresh could repair them.
+        let db = rusqlite::Connection::open(desktop.metadata_dir().join("local.db")).unwrap();
+        let indexed: String = db
+            .query_row(
+                "SELECT body FROM indexed_pages WHERE path='sync.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(indexed.contains("Draftonly"), "{indexed}");
+        assert_eq!(desktop.list_spaces().unwrap().len(), 1);
+        assert_eq!(
+            read(&live, "list_broken_links", json!({}))["results"][0]["target"],
+            "missing.md"
+        );
+    }
+
+    #[test]
+    fn invalid_foreign_or_closed_change_never_falls_back_to_draft_or_cached_hits() {
+        let (temp, desktop, slug) = setup();
+        let change = desktop.create_agent_change(&slug, "Research").unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        desktop.add_space("Other", "other", &other).unwrap();
+        let mut foreign = launch(&desktop, &slug, Some(&change.id));
+        foreign.space_slug = "other".into();
+        assert!(McpSession::open(foreign).is_err());
+        assert!(McpSession::open(launch(&desktop, &slug, Some("../other"))).is_err());
+
+        let background = McpSession::open(launch(&desktop, &slug, Some(&change.id))).unwrap();
+        let query = json!({"query":"replication"});
+        assert_eq!(
+            read(&background, "search_pages", query.clone())["results"][0]["path"],
+            "sync.md"
+        );
+        desktop.discard_agent_change(&slug, &change.id).unwrap();
+        assert!(McpSession::open(launch(&desktop, &slug, Some(&change.id))).is_err());
+        let error = call(&background, "search_pages", query);
+        assert_eq!(error["isError"], true);
+        assert!(error["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("discarded"));
+        assert_eq!(
+            call(&background, "get_page", json!({"path":"sync.md"}))["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn background_rechecks_the_managed_branch_on_every_call() {
+        let (_temp, desktop, slug) = setup();
+        let change = desktop.create_agent_change(&slug, "Research").unwrap();
+        let session = McpSession::open(launch(&desktop, &slug, Some(&change.id))).unwrap();
+        let tree = git2::Repository::open(&change.worktree_path).unwrap();
+        let head = tree.head().unwrap().target().unwrap();
+        tree.set_head_detached(head).unwrap();
+        assert_eq!(
+            call(&session, "get_space_context", json!({}))["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn mcp_startup_leaves_other_registered_branches_alone() {
+        let (temp, desktop, slug) = setup();
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        desktop.add_space("Other", "other", &other).unwrap();
+        let repo = git2::Repository::open(&other).unwrap();
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("unrelated", &commit, false).unwrap();
+        repo.set_head("refs/heads/unrelated").unwrap();
+        McpSession::open(launch(&desktop, &slug, None)).unwrap();
+        assert_eq!(repo.head().unwrap().shorthand(), Some("unrelated"));
     }
 
     #[test]
@@ -656,6 +925,25 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(parsed.space_slug, "research");
+        assert_eq!(parsed.change_id, None);
+        for invalid in [
+            vec!["-change", "one"],
+            vec!["change", "one"],
+            vec!["one"],
+            vec!["--mcp"],
+            vec!["--space", "other"],
+            vec!["--change", "one", "two"],
+            vec!["--change"],
+            vec!["--change=one"],
+            vec!["--change", ""],
+            vec!["--change", "--metadata-dir", "/tmp/metadata"],
+            vec!["--change", "one", "--change", "two"],
+        ] {
+            let args = ["cowiki", "--mcp", "--space", "research"]
+                .into_iter()
+                .chain(invalid);
+            assert!(super::parse_launch_args(args).is_err());
+        }
         assert_eq!(
             parsed.metadata_dir,
             std::path::PathBuf::from("/tmp/cowiki-index")

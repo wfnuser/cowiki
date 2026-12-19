@@ -229,7 +229,10 @@ mod tests {
             super::super::AgentKind::Claude,
             super::super::TerminalMode::Live,
             super::super::TerminalIntent::Run,
-            "notes",
+            &super::super::TerminalIdentity {
+                space_slug: "notes".into(),
+                change_id: None,
+            },
             &shim,
             &root.join("CoWiki.exe"),
             Some(task),

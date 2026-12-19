@@ -159,6 +159,15 @@ struct TerminalIdentity {
 }
 
 impl TerminalIdentity {
+    fn mcp_args(&self) -> Vec<String> {
+        let mut args = vec!["--mcp".to_string()];
+        args.extend(crate::mcp::scope_args(
+            &self.space_slug,
+            self.change_id.as_deref(),
+        ));
+        args
+    }
+
     fn scope(&self) -> ExecutionScope {
         match self.change_id.as_deref() {
             Some(change_id) => ExecutionScope::background(&self.space_slug, change_id),
@@ -429,7 +438,6 @@ fn terminal_create_blocking(
         request.change_id.as_deref(),
         &request.cwd,
     )?;
-    let space = local_engine.find_space(&request.space_slug)?;
     validate_initial_command(request.agent, request.initial_command.as_deref())?;
     validate_terminal_agent(request.agent)?;
     if request.intent == TerminalIntent::Login
@@ -466,14 +474,14 @@ fn terminal_create_blocking(
     let executable = std::env::current_exe()
         .map_err(|error| format!("cannot locate CoWiki MCP executable: {error}"))?;
     if matches!(request.agent, AgentKind::Antigravity) {
-        ensure_antigravity_mcp_config(&cwd, &executable, &space.slug)?;
+        ensure_antigravity_mcp_config(&cwd, &executable, &identity)?;
     }
     let task_prompt = validate_task_prompt(request.task_prompt.as_deref())?;
     let agent_launch = build_agent_command(
         request.agent,
         request.mode,
         request.intent,
-        &space.slug,
+        &identity,
         &agent_executable,
         &executable,
         task_prompt.as_deref(),
@@ -655,7 +663,7 @@ fn build_agent_command(
     agent: AgentKind,
     mode: TerminalMode,
     intent: TerminalIntent,
-    space_slug: &str,
+    identity: &TerminalIdentity,
     agent_executable: &Path,
     executable: &Path,
     task_prompt: Option<&str>,
@@ -664,7 +672,7 @@ fn build_agent_command(
         return AgentLaunchCommand::new(agent_executable, &[lit("login")], Vec::new());
     }
     let executable_text = executable.to_string_lossy();
-    let mcp_args = vec!["--mcp", "--space", space_slug];
+    let mcp_args = identity.mcp_args();
     let prompt = match task_prompt {
         Some(task) => format!(
             "{SPACE_PROTOCOL} {} The app assigned this current task; begin with it now:\n{task}",
@@ -1224,7 +1232,7 @@ fn shell_quote(value: &str) -> String {
 fn ensure_antigravity_mcp_config(
     cwd: &Path,
     executable: &Path,
-    space_slug: &str,
+    identity: &TerminalIdentity,
 ) -> Result<(), String> {
     let agents_dir = cwd.join(".agents");
     let config_path = agents_dir.join("mcp_config.json");
@@ -1272,7 +1280,7 @@ fn ensure_antigravity_mcp_config(
         "cowiki".to_string(),
         serde_json::json!({
             "command": executable.to_string_lossy(),
-            "args": ["--mcp", "--space", space_slug],
+            "args": identity.mcp_args(),
         }),
     );
 
@@ -1656,6 +1664,13 @@ mod tests {
         assert!(validate_session_id("other:00000000-0000-0000-0000-000000000000").is_err());
     }
 
+    fn terminal_identity(change_id: Option<&str>) -> TerminalIdentity {
+        TerminalIdentity {
+            space_slug: "research-space".into(),
+            change_id: change_id.map(String::from),
+        }
+    }
+
     #[test]
     fn launches_agents_with_read_only_cowiki_mcp_and_maintenance_protocol() {
         let executable = Path::new("/Applications/CoWiki.app/Contents/MacOS/cowiki-desktop");
@@ -1663,7 +1678,7 @@ mod tests {
             AgentKind::Codex,
             TerminalMode::Live,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(None),
             Path::new("/opt/homebrew/bin/codex"),
             executable,
             Some("Organize sources/_encoded/example.md"),
@@ -1672,7 +1687,7 @@ mod tests {
             AgentKind::Claude,
             TerminalMode::Background,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(Some("change-1")),
             Path::new("/opt/homebrew/bin/claude"),
             executable,
             None,
@@ -1685,10 +1700,10 @@ mod tests {
             .environment_value("COWIKI_CODEX_MCP_COMMAND")
             .unwrap()
             .contains("mcp_servers.cowiki.command"));
-        assert!(codex
-            .environment_value("COWIKI_CODEX_MCP_ARGS")
-            .unwrap()
-            .contains("research-space"));
+        assert_eq!(
+            codex.environment_value("COWIKI_CODEX_MCP_ARGS"),
+            Some(r#"mcp_servers.cowiki.args=["--mcp","--space","research-space"]"#)
+        );
         assert!(codex
             .environment_value("COWIKI_AGENT_PROMPT")
             .unwrap()
@@ -1703,10 +1718,16 @@ mod tests {
             .contains("Organize sources/_encoded/example.md"));
         assert!(claude.shell_command().contains("--mcp-config"));
         assert!(claude.shell_command().contains("--append-system-prompt"));
-        assert!(claude
-            .environment_value("COWIKI_CLAUDE_MCP_CONFIG")
-            .unwrap()
-            .contains("cowiki"));
+        let config: serde_json::Value = serde_json::from_str(
+            claude
+                .environment_value("COWIKI_CLAUDE_MCP_CONFIG")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["mcpServers"]["cowiki"]["args"],
+            serde_json::json!(["--mcp", "--space", "research-space", "--change", "change-1"])
+        );
         assert!(claude
             .environment_value("COWIKI_AGENT_PROMPT")
             .unwrap()
@@ -1720,7 +1741,7 @@ mod tests {
             AgentKind::Grok,
             TerminalMode::Live,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(None),
             Path::new("/opt/homebrew/bin/grok"),
             executable,
             None,
@@ -1729,7 +1750,7 @@ mod tests {
             AgentKind::Antigravity,
             TerminalMode::Live,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(None),
             Path::new("/opt/homebrew/bin/agy"),
             executable,
             None,
@@ -1738,7 +1759,7 @@ mod tests {
             AgentKind::OpenCode,
             TerminalMode::Live,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(None),
             Path::new("/opt/homebrew/bin/opencode"),
             executable,
             None,
@@ -1747,7 +1768,7 @@ mod tests {
             AgentKind::Hermes,
             TerminalMode::Live,
             TerminalIntent::Run,
-            "research-space",
+            &terminal_identity(None),
             Path::new("/opt/homebrew/bin/hermes"),
             executable,
             None,
@@ -1796,7 +1817,12 @@ mod tests {
         .unwrap();
         let executable = Path::new("/Applications/CoWiki.app/Contents/MacOS/cowiki-desktop");
 
-        ensure_antigravity_mcp_config(temp.path(), executable, "research-space").unwrap();
+        ensure_antigravity_mcp_config(
+            temp.path(),
+            executable,
+            &terminal_identity(Some("change-2")),
+        )
+        .unwrap();
 
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(agents_dir.join("mcp_config.json")).unwrap())
@@ -1808,7 +1834,7 @@ mod tests {
         );
         assert_eq!(
             config["mcpServers"]["cowiki"]["args"],
-            serde_json::json!(["--mcp", "--space", "research-space"])
+            serde_json::json!(["--mcp", "--space", "research-space", "--change", "change-2"])
         );
     }
 
@@ -1830,7 +1856,7 @@ mod tests {
                 agent,
                 TerminalMode::Live,
                 TerminalIntent::Run,
-                "notes",
+                &terminal_identity(None),
                 Path::new(r"C:\Agent files\agent.exe"),
                 executable,
                 Some(task),
@@ -1862,7 +1888,7 @@ mod tests {
             AgentKind::Codex,
             TerminalMode::Live,
             TerminalIntent::Login,
-            "notes",
+            &terminal_identity(None),
             Path::new("codex.exe"),
             executable,
             None,
@@ -1880,7 +1906,7 @@ mod tests {
             AgentKind::Claude,
             TerminalMode::Background,
             TerminalIntent::Run,
-            "general-5371996c",
+            &terminal_identity(Some("change-1")),
             Path::new("/opt/homebrew/bin/claude"),
             executable,
             None,

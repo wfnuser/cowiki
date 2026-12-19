@@ -347,8 +347,45 @@ pub const QUIT_CHECKPOINT_LABEL: &str = "Checkpoint on quit";
 impl LocalEngine {
     pub fn open(metadata_dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(metadata_dir).map_err(|e| e.to_string())?;
-        let mut connection =
+        let connection =
             Connection::open(metadata_dir.join("local.db")).map_err(|e| e.to_string())?;
+        let engine = Self::from_connection(metadata_dir, connection)?;
+        engine.prepare_registered_spaces()?;
+        Ok(engine)
+    }
+
+    /// MCP may refresh the derived index, but only desktop startup may switch
+    /// branches or migrate Markdown in registered Spaces.
+    pub(crate) fn open_mcp_index(metadata_dir: &Path) -> Result<Self, String> {
+        let connection = Connection::open_with_flags(
+            metadata_dir.join("local.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|e| e.to_string())?;
+        Self::from_connection(metadata_dir, connection)
+    }
+
+    /// Background sessions only consult the on-disk registry to validate
+    /// their binding. In particular they never initialize the Draft index.
+    pub(crate) fn open_mcp_registry(metadata_dir: &Path) -> Result<Self, String> {
+        let connection = Connection::open_with_flags(
+            metadata_dir.join("local.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self::with_database(metadata_dir, connection))
+    }
+
+    /// Give a managed worktree its own derived rows, with the original Space
+    /// identity. Never register the worktree or index its edits in local.db.
+    pub(crate) fn worktree_index(&self, space: Space) -> Result<Self, String> {
+        let connection = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let index = Self::from_connection(&self.metadata_dir, connection)?;
+        index.register_space(space)?;
+        Ok(index)
+    }
+
+    fn from_connection(metadata_dir: &Path, mut connection: Connection) -> Result<Self, String> {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
@@ -372,7 +409,11 @@ impl LocalEngine {
             .map_err(|e| e.to_string())?;
         comments::initialize(&connection)?;
         knowledge_index::initialize(&mut connection)?;
-        let engine = Self {
+        Ok(Self::with_database(metadata_dir, connection))
+    }
+
+    fn with_database(metadata_dir: &Path, connection: Connection) -> Self {
+        Self {
             db: Arc::new(Mutex::new(connection)),
             metadata_dir: metadata_dir.to_path_buf(),
             search_index_checked: Arc::new(Mutex::new(false)),
@@ -381,9 +422,7 @@ impl LocalEngine {
             auto_checkpoints: Arc::new(Mutex::new(HashMap::new())),
             auto_checkpoint_enabled: Arc::new(AtomicBool::new(true)),
             snapshot_cache: Arc::new(Mutex::new(HashMap::new())),
-        };
-        engine.prepare_registered_spaces()?;
-        Ok(engine)
+        }
     }
 
     pub(crate) fn lock_mutations(&self) -> Result<MutexGuard<'_, ()>, String> {
@@ -509,14 +548,17 @@ impl LocalEngine {
     }
 
     fn insert_space(&self, name: &str, slug: &str, local_path: &Path) -> Result<Space, String> {
-        let space = Space {
+        self.register_space(Space {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.trim().to_string(),
             slug: slug.to_string(),
             visibility: "private".to_string(),
             role: "owner".to_string(),
             local_path: local_path.to_path_buf(),
-        };
+        })
+    }
+
+    fn register_space(&self, space: Space) -> Result<Space, String> {
         let db = self
             .db
             .lock()
