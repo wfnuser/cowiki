@@ -58,6 +58,21 @@ Codex and Claude Code receive the embedded MCP configuration automatically.
 Agents without MCP access can still work directly in the selected folder and
 use normal file search, following the same skill contract.
 
+## Searching Chinese text
+
+For a phrase of 2–64 consecutive Han characters, try `search_pages` first.
+For example, `营业执照` matches `新商家必须提交营业执照` inside a section.
+The local index also covers page titles and aliases. Exact phrases respect
+punctuation and section boundaries. Mixed-script queries retain the existing
+tokenizer.
+
+For a Chinese question, `hybrid_search` can use adjacent character pairs
+when no exact phrase matches. With the default local embedding model, a
+vector-only candidate also needs two distinct characters from the query
+when lexical search is enabled. This check does not apply to remote models
+or to `use_lexical: false`. Check the cited lines before answering. A shared
+word can identify the right topic even when the page lacks the requested fact.
+
 ## Manual development launch
 
 The app normally supplies these arguments. For protocol testing, run the built
